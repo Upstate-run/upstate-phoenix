@@ -44,7 +44,8 @@ defmodule UpstatePhoenix.Actions do
 
   ## Bounds
 
-  The top 10 actions per minute by total time are reported, for the last 15 closed minutes.
+  The top 25 actions per minute by total time are reported, for the last 15 closed minutes,
+  with `dropped` set to how many further actions that minute had.
   At most 200 distinct action names are kept per minute (further names are dropped), and
   minutes older than 20 minutes are discarded. The state is per VM, in ETS.
   """
@@ -58,7 +59,7 @@ defmodule UpstatePhoenix.Actions do
   @max_name_bytes 200
   @retain_minutes 20
   @window_minutes 15
-  @top 10
+  @top 25
   @prune_every :timer.seconds(30)
   @dispatch_id "upstate-phoenix-actions-dispatch"
   @query_id "upstate-phoenix-actions-query"
@@ -102,8 +103,8 @@ defmodule UpstatePhoenix.Actions do
   end
 
   @doc """
-  The `actions` section: the last 15 closed minutes, ascending, each with at most 10 items
-  by total time. Minutes with no data are omitted.
+  The `actions` section: the last 15 closed minutes, ascending, each with at most 25 items
+  by total time and `dropped`, the number of further actions that minute. Minutes with no data are omitted.
   """
   def snapshot(now \\ System.os_time(:second)) do
     current = div(now, 60)
@@ -128,7 +129,9 @@ defmodule UpstatePhoenix.Actions do
       |> Enum.map(fn {minute, rows} ->
         %{
           "minute" => minute |> Kernel.*(60) |> DateTime.from_unix!() |> DateTime.to_iso8601(),
-          "items" => rows |> Enum.sort_by(&(-elem(&1, 3))) |> Enum.take(@top) |> Enum.map(&item/1)
+          "items" =>
+            rows |> Enum.sort_by(&(-elem(&1, 3))) |> Enum.take(@top) |> Enum.map(&item/1),
+          "dropped" => max(length(rows) - @top, 0)
         }
       end)
     end

@@ -4,7 +4,7 @@ defmodule UpstatePhoenix.Application do
 
   @impl true
   def start(_type, _args) do
-    Supervisor.start_link([UpstatePhoenix.Actions],
+    Supervisor.start_link([UpstatePhoenix.Actions, UpstatePhoenix.JobRuns],
       strategy: :one_for_one,
       name: UpstatePhoenix.Supervisor
     )

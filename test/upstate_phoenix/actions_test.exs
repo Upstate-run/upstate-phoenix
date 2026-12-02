@@ -67,13 +67,19 @@ defmodule UpstatePhoenix.ActionsTest do
     assert Enum.map(snapshot(), &hd(&1["items"])["name"]) == ["Earlier#a", "Closed#a"]
   end
 
-  test "keeps the top 10 per minute by total time" do
-    for i <- 1..15, do: Actions.record("C#a#{i}", i * 10, 0, false, @base)
+  test "keeps the top 25 per minute by total time and counts what it dropped" do
+    for i <- 1..30, do: Actions.record("C#a#{i}", i * 10, 0, false, @base)
 
-    [%{"items" => items}] = snapshot()
-    assert length(items) == 10
-    assert hd(items)["name"] == "C#a15"
+    [%{"items" => items, "dropped" => dropped}] = snapshot()
+    assert length(items) == 25
+    assert dropped == 5
+    assert hd(items)["name"] == "C#a30"
     refute Enum.any?(items, &(&1["name"] == "C#a5"))
+  end
+
+  test "dropped is 0 when every action fits" do
+    Actions.record("C#a1", 10, 0, false, @base)
+    assert [%{"dropped" => 0}] = snapshot()
   end
 
   test "stores at most 200 names per minute" do

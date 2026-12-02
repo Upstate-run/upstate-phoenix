@@ -1,3 +1,8 @@
+# 0.8.0
+
+- Report job runs: a new per-minute `job_runs` section, the same wire shape as `actions`, built from `[:oban, :job, :stop | :exception]` telemetry. It counts the runs of every Oban worker module this VM executed (`count`), how many failed (`errors`: raised, exited or returned an error; cancelled and snoozed runs are not counted) and run-time `duration_buckets`. Upstate attributes the runs to the revision of the container that executed them, so a deploy can be compared job by job. Worker module names only: never arguments, queue names, errors or metadata. At most 200 names per minute, 20 minutes retained, in memory per VM, started with the package's supervised collector.
+- Report the top 25 actions per minute (was 10) and the top 25 job runs, each minute with `dropped`, the number of further actions or workers the cut left out. Servers that predate this keep the first 10. Each of `actions` and `job_runs` is kept to 32 KB of JSON, dropping the oldest minutes first, so a host with several containers stays inside the observer's 256 KiB observation limit. `oban: false` also turns `job_runs` off (it reports `[]`).
+
 # 0.7.0
 
 - Report BEAM and Ecto pool facts: a `beam` section (run queue, schedulers online, scheduler utilization since the previous report, total memory, process count and limit) and an `ecto_pool` section for the first repo (configured pool size and the 95th percentile of connection queue time from the last 256 queries). `scheduler_utilization` is `null` on the first report after boot; `ecto_pool.busy` is always `null` because DBConnection does not expose it. `runtime_tools` is now a dependency application (for `:scheduler`). Each section is read on its own and is `null` if it cannot be read.

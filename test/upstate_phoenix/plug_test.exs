@@ -241,6 +241,50 @@ defmodule UpstatePhoenix.PlugTest do
       assert length(item["duration_buckets"]) == 12
     end
 
+    test "job_runs is the closed-minute Oban run rollup, empty with no runs" do
+      UpstatePhoenix.JobRuns.reset()
+      assert json(health())["job_runs"] == []
+
+      now = System.os_time(:second)
+      UpstatePhoenix.JobRuns.record("MyApp.Workers.Mail", 12, true, now - 120)
+      on_exit(&UpstatePhoenix.JobRuns.reset/0)
+
+      assert [%{"minute" => minute, "items" => [item], "dropped" => 0}] =
+               json(health())["job_runs"]
+
+      assert {:ok, _, 0} = DateTime.from_iso8601(minute)
+      assert %{"name" => "MyApp.Workers.Mail", "count" => 1, "errors" => 1} = item
+      assert length(item["duration_buckets"]) == 12
+    end
+
+    test "oban: false reports no job runs" do
+      UpstatePhoenix.JobRuns.reset()
+      on_exit(&UpstatePhoenix.JobRuns.reset/0)
+
+      UpstatePhoenix.JobRuns.record(
+        "MyApp.Workers.Mail",
+        12,
+        false,
+        System.os_time(:second) - 120
+      )
+
+      assert [_] = json(health())["job_runs"]
+      assert json(health(Keyword.put(@opts, :oban, false)))["job_runs"] == []
+    end
+
+    test "actions and job runs are trimmed to a byte budget, newest minutes first" do
+      minutes =
+        for m <- 1..10 do
+          %{"minute" => "m#{m}", "items" => [%{"name" => String.duplicate("a", 1_000)}]}
+        end
+
+      kept = UpstatePhoenix.Health.budget(minutes, 3_500)
+      assert Enum.map(kept, & &1["minute"]) == ["m8", "m9", "m10"]
+      assert [%{"minute" => "m10"}] = UpstatePhoenix.Health.budget(minutes, 10)
+      assert UpstatePhoenix.Health.budget([], 10) == []
+      assert UpstatePhoenix.Health.budget(minutes) == minutes
+    end
+
     test "version falls back to KAMAL_VERSION, then unknown" do
       System.put_env("KAMAL_VERSION", "kamal-7")
       assert json(health())["version"] == "kamal-7"

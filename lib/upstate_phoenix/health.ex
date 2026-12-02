@@ -5,7 +5,8 @@ defmodule UpstatePhoenix.Health do
   `database.ok: false` and the status is 503.
 
   Sections that only make sense for Rails (`rails`, `ruby`, `puma`, `active_record_pool`,
-  `cache`) are omitted. `actions` is the per-minute rollup from `UpstatePhoenix.Actions`.
+  `cache`) are omitted. `actions` is the per-minute rollup from `UpstatePhoenix.Actions` and `job_runs` the
+  per-minute Oban run rollup from `UpstatePhoenix.JobRuns`.
   """
 
   alias UpstatePhoenix.{Database, Jobs, Recurring}
@@ -40,13 +41,39 @@ defmodule UpstatePhoenix.Health do
       "ecto_pool" => section(fn -> UpstatePhoenix.Runtime.ecto_pool(config.repos) end),
       "database" => database,
       "jobs" => jobs,
-      "actions" => section(fn -> UpstatePhoenix.Actions.snapshot() end)
+      "actions" => section(fn -> budget(UpstatePhoenix.Actions.snapshot()) end),
+      "job_runs" => section(fn -> job_runs(config) end)
     }
 
     body = if recurring, do: Map.put(body, "recurring", recurring), else: body
 
     status = if match?(%{"ok" => false}, database), do: 503, else: 200
     {status, body}
+  end
+
+  # `oban: false` switches Oban reporting off, including the per-worker run counts.
+  defp job_runs(%{oban: false}), do: []
+  defp job_runs(_config), do: budget(UpstatePhoenix.JobRuns.snapshot())
+
+  # The observer sends every container's body in one observation of at most 256 KiB and drops
+  # whole reports when it is over, so each rollup section keeps the newest minutes that fit in
+  # this many bytes of JSON. Older minutes were already sent by earlier polls.
+  @section_budget_bytes 32_768
+
+  @doc false
+  def budget(minutes, limit \\ @section_budget_bytes) do
+    {kept, _bytes} =
+      minutes
+      |> Enum.reverse()
+      |> Enum.reduce({[], 0}, fn minute, {kept, bytes} ->
+        size = byte_size(UpstatePhoenix.JSON.encode!(minute))
+
+        if kept == [] or bytes + size <= limit,
+          do: {[minute | kept], bytes + size},
+          else: {kept, limit + 1}
+      end)
+
+    kept
   end
 
   @doc false
