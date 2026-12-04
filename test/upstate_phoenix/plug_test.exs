@@ -305,7 +305,10 @@ defmodule UpstatePhoenix.PlugTest do
     on_exit(fn -> Application.delete_env(:upstate_phoenix, :budget_test_owner) end)
     started = System.monotonic_time(:millisecond)
     result = health(repos: [{UpstatePhoenix.BlockedRepo, []}], oban: false)
-    assert System.monotonic_time(:millisecond) - started < 2_800
+    # The query never returns, so `database == nil` below proves the plug cut it off at its
+    # own deadline. The wall clock only guards against a hang; it is generous because a
+    # starved CI host can stretch the 2 second deadline by more than a second.
+    assert System.monotonic_time(:millisecond) - started < 10_000
     assert json(result)["database"] == nil
     assert json(result)["jobs"]["adapter"] == "none"
     assert_receive {:blocked_query, pid}

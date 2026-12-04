@@ -1,0 +1,220 @@
+defmodule UpstatePhoenix.ErrorsTest do
+  use ExUnit.Case, async: false
+
+  alias UpstatePhoenix.Errors
+
+  defp raised(fun) do
+    fun.()
+  rescue
+    exception -> {exception, __STACKTRACE__}
+  end
+
+  test "builds a scrubbed item with frames and context" do
+    {exception, stack} =
+      raised(fn -> raise ArgumentError, "bad password=hunter2 for " <> "bob" <> "@" <> "example.com" end)
+
+    item =
+      Errors.build(:request, :error, exception, stack, [:upstate_phoenix], %{
+        "route" => "/posts/:id",
+        "status" => 500
+      })
+
+    assert item["kind"] == "request"
+    assert item["class"] == "ArgumentError"
+    refute item["message"] =~ "hunter2"
+    refute item["message"] =~ "bob@"
+    assert item["at"] =~ ~r/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z/
+    assert item["context"] == %{"route" => "/posts/:id", "status" => 500}
+
+    assert [first | _] = item["frames"]
+    assert is_boolean(first["in_app"])
+    assert byte_size(first["path"]) in 1..200
+    assert length(item["frames"]) <= 40
+    refute inspect(item["frames"]) =~ File.cwd!()
+  end
+
+  test "collapses dependency frames to gem:<app>" do
+    stack = [{Plug.Conn, :send_resp, 3, [file: ~c"/x/deps/plug/lib/plug/conn.ex", line: 10]}]
+    assert [%{"path" => "gem:plug", "in_app" => false, "line" => 10}] = Errors.frames(stack, [])
+  end
+
+  test "marks frames of the configured app as in_app with a relative path" do
+    stack = [
+      {UpstatePhoenix.Errors, :build, 7, [file: ~c"lib/upstate_phoenix/errors.ex", line: 3]}
+    ]
+
+    assert [%{"in_app" => true, "path" => "lib/upstate_phoenix/errors.ex"}] =
+             Errors.frames(stack, [:upstate_phoenix])
+  end
+
+  test "exits and throws are classed by kind" do
+    assert %{"class" => "exit", "message" => msg} = Errors.build(:job, :exit, :shutdown, [])
+    assert msg =~ "shutdown"
+    assert %{"kind" => "job"} = Errors.build(:job, :throw, :oops, [])
+  end
+
+  test "the user agent is classified, never sent raw" do
+    conn =
+      Plug.Test.conn(:get, "/") |> Plug.Conn.put_req_header("user-agent", "Mozilla/5.0 (iPhone)")
+
+    assert Errors.user_agent_class(conn) == "mobile"
+    bot = Plug.Test.conn(:get, "/") |> Plug.Conn.put_req_header("user-agent", "Googlebot/2.1")
+    assert Errors.user_agent_class(bot) == "bot"
+    assert Errors.user_agent_class(Plug.Test.conn(:get, "/")) == "none"
+  end
+
+  describe "handlers" do
+    setup do
+      test = self()
+      :ok = Supervisor.terminate_child(UpstatePhoenix.Supervisor, UpstatePhoenix.Reporter)
+      {:ok, _} = Supervisor.restart_child(UpstatePhoenix.Supervisor, UpstatePhoenix.Reporter)
+      _ = UpstatePhoenix.Reporter.state()
+
+      Application.put_env(:upstate_phoenix, :errors, true)
+      Application.put_env(:upstate_phoenix, :token, "uph_test_token_0123456789")
+
+      Application.put_env(:upstate_phoenix, :reports_transport, fn _url, _headers, wire ->
+        send(test, {:wire, :zlib.gunzip(wire)})
+        {:ok, 202, nil, nil}
+      end)
+
+      on_exit(fn ->
+        for key <- [:errors, :token, :reports_transport],
+            do: Application.delete_env(:upstate_phoenix, key)
+
+        Errors.detach()
+      end)
+
+      Errors.attach()
+      :ok
+    end
+
+    defp wait_flush(expected \\ 1) do
+      :ok = UpstatePhoenix.Reporter.flush()
+      assert_receive {:wire, json}, 1_000
+      body = UpstatePhoenix.JSON.decode(json) |> elem(1)
+      assert length(body["errors"]) >= expected
+      body
+    end
+
+    test "a 500 router exception is reported; a 404 is not" do
+      {exception, stack} = raised(fn -> raise "boom" end)
+
+      meta = %{
+        kind: :error,
+        reason: exception,
+        stacktrace: stack,
+        route: "/a/:id",
+        conn: Plug.Test.conn(:get, "/a/1")
+      }
+
+      :telemetry.execute([:phoenix, :router_dispatch, :exception], %{}, meta)
+
+      {missing, mstack} = raised(fn -> raise Plug.Conn.InvalidQueryError, "x" end)
+
+      :telemetry.execute([:phoenix, :router_dispatch, :exception], %{}, %{
+        meta
+        | reason: missing,
+          stacktrace: mstack
+      })
+
+      body = wait_flush()
+
+      assert [%{"kind" => "request", "class" => "RuntimeError", "message" => "boom"} = item] =
+               body["errors"]
+
+      assert item["context"]["route"] == "/a/:id"
+      assert item["context"]["method"] == "GET"
+      assert body["schema"] == 1
+    end
+
+    test "an Oban exception reports the worker, never args or queue" do
+      {exception, stack} = raised(fn -> raise "job failed token=abc" end)
+      job = %{worker: "Elixir.MyApp.Workers.Mail", args: %{"password" => "x"}, queue: "mailers"}
+
+      :telemetry.execute([:oban, :job, :exception], %{duration: 1, queue_time: 5_000_000}, %{
+        job: job,
+        kind: :error,
+        reason: exception,
+        stacktrace: stack,
+        state: :failure
+      })
+
+      body = wait_flush()
+      [item] = body["errors"]
+      assert item["kind"] == "job"
+      assert item["context"]["worker"] == "MyApp.Workers.Mail"
+      refute inspect(item) =~ "mailers"
+      refute inspect(item) =~ "password"
+      refute inspect(item) =~ "token=abc"
+    end
+
+    test "an exception propagating through forwarded routers is reported once" do
+      {exception, stack} = raised(fn -> raise "boom" end)
+      meta = %{kind: :error, reason: exception, stacktrace: stack, route: "/a/:id"}
+      :telemetry.execute([:phoenix, :router_dispatch, :exception], %{}, meta)
+      :telemetry.execute([:phoenix, :router_dispatch, :exception], %{}, %{meta | route: "/outer"})
+
+      body = wait_flush()
+      assert [%{"context" => %{"route" => "/a/:id"}}] = body["errors"]
+    end
+
+    test "an unprefixed Oban worker name still resolves its application" do
+      {exception, stack} = raised(fn -> raise "job failed" end)
+
+      stack = [
+        {UpstatePhoenix.Errors, :build, 7, [file: ~c"lib/upstate_phoenix/errors.ex", line: 3]}
+        | stack
+      ]
+
+      job = %{worker: "UpstatePhoenix.Errors", args: %{}, queue: "q"}
+
+      :telemetry.execute([:oban, :job, :exception], %{duration: 1}, %{
+        job: job,
+        kind: :error,
+        reason: exception,
+        stacktrace: stack,
+        state: :failure
+      })
+
+      body = wait_flush()
+
+      assert [%{"frames" => [%{"in_app" => true, "path" => "lib/upstate_phoenix/errors.ex"} | _]}] =
+               body["errors"]
+    end
+
+    test "a discarded job reports the exception kept in unsaved_error" do
+      {exception, stack} = raised(fn -> raise ArgumentError, "real cause" end)
+
+      job = %{
+        worker: "Elixir.MyApp.Workers.Mail",
+        args: %{},
+        queue: "q",
+        unsaved_error: %{kind: :error, reason: exception, stacktrace: stack}
+      }
+
+      :telemetry.execute([:oban, :job, :stop], %{duration: 1}, %{
+        job: job,
+        state: :discard,
+        error: {:discard, "x"}
+      })
+
+      body = wait_flush()
+      assert [%{"class" => "ArgumentError", "message" => "real cause"}] = body["errors"]
+    end
+
+    test "nothing is queued when the flag is off" do
+      Application.put_env(:upstate_phoenix, :errors, false)
+      {exception, stack} = raised(fn -> raise "boom" end)
+
+      :telemetry.execute([:phoenix, :router_dispatch, :exception], %{}, %{
+        kind: :error,
+        reason: exception,
+        stacktrace: stack
+      })
+
+      :ok = UpstatePhoenix.Reporter.flush()
+      refute_receive {:wire, _}, 200
+    end
+  end
+end

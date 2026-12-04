@@ -135,4 +135,23 @@ defmodule UpstatePhoenix.JobRunsTest do
       refute inspect(:ets.tab2list(:upstate_phoenix_job_runs)) =~ "secret"
     end
   end
+
+  test "sanitize_name keeps contract characters, replaces the rest and caps at 200" do
+    assert JobRuns.sanitize_name("My App.Worker:run #1/x-y") == "My_App.Worker:run_#1/x-y"
+    assert JobRuns.sanitize_name("é<b>") == "__b_"
+    assert JobRuns.sanitize_name(String.duplicate("a", 300)) |> byte_size() == 200
+    assert JobRuns.sanitize_name("") == nil
+    assert JobRuns.sanitize_name(nil) == nil
+  end
+
+  test "runs without a usable name are skipped and counted" do
+    before = JobRuns.skipped_names()
+    JobRuns.record("", 1, false, @base)
+    JobRuns.record(nil, 1, false, @base)
+    assert JobRuns.skipped_names() == before + 2
+
+    assert JobRuns.snapshot(@now)
+           |> Enum.flat_map(& &1["items"])
+           |> Enum.all?(&(&1["name"] =~ ~r/\A[\w:#\/.\-]{1,200}\z/))
+  end
 end

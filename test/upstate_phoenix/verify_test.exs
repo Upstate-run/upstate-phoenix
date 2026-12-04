@@ -19,11 +19,45 @@ defmodule UpstatePhoenix.VerifyTest do
     :ok
   end
 
+  defp core(report), do: Enum.reject(report.checks, &(&1.name == "error reporting"))
+
+  describe "error reporting check" do
+    setup do
+      on_exit(fn -> Application.delete_env(:upstate_phoenix, :errors) end)
+    end
+
+    defp errors_check(report), do: Enum.find(report.checks, &(&1.name == "error reporting"))
+
+    test "is a note and sends nothing while off" do
+      System.put_env("UPSTATE_HEALTH_TOKEN", @token)
+      check = errors_check(Verify.run(repos: [], oban: false))
+      assert check.status == "note"
+      assert check.detail =~ "Nothing is sent"
+    end
+
+    test "is ok when on with a token, and never prints the token" do
+      System.put_env("UPSTATE_HEALTH_TOKEN", @token)
+      Application.put_env(:upstate_phoenix, :errors, true)
+      report = Verify.run(repos: [], oban: false)
+      check = errors_check(report)
+      assert check.status == "ok"
+      assert check.detail =~ "/ingest/v1/app-reports"
+      refute Verify.render(report) =~ @token
+    end
+
+    test "fails when on without a token" do
+      Application.put_env(:upstate_phoenix, :errors, true)
+      report = Verify.run(repos: [], oban: false, environment: "prod")
+      assert errors_check(report).status == "failed"
+      refute report.ok
+    end
+  end
+
   test "disabled without a token in production, with a next action" do
     report = Verify.run(repos: [], oban: false, environment: "prod")
     refute report.ok
     refute report.token.present
-    assert [%{status: "disabled", action: action}] = report.checks
+    assert [%{status: "disabled", action: action}] = core(report)
     assert action =~ "UPSTATE_HEALTH_TOKEN"
   end
 
@@ -31,7 +65,7 @@ defmodule UpstatePhoenix.VerifyTest do
     for env <- ["dev", "test"] do
       report = Verify.run(repos: [], oban: false, otp_app: :my_app, environment: env)
       assert report.ok
-      assert [%{status: "note", action: action}] = report.checks
+      assert [%{status: "note", action: action}] = core(report)
 
       assert action =~
                "kamal app exec --reuse 'bin/my_app eval \"UpstatePhoenix.Verify.main()\"'"
@@ -56,7 +90,7 @@ defmodule UpstatePhoenix.VerifyTest do
     report = Verify.run(repos: [], oban: false)
     assert report.ok, inspect(report.checks)
 
-    assert Enum.map(report.checks, & &1.name) == [
+    assert Enum.map(core(report), & &1.name) == [
              "configured",
              "authorization",
              "health response"
@@ -79,7 +113,7 @@ defmodule UpstatePhoenix.VerifyTest do
     System.put_env("UPSTATE_HEALTH_TOKEN", "  ")
 
     assert [%{status: "disabled"}] =
-             Verify.run(repos: [], oban: false, environment: "prod").checks
+             core(Verify.run(repos: [], oban: false, environment: "prod"))
 
     System.put_env("UPSTATE_HEALTH_TOKEN", @token)
     assert Verify.run(repos: [], oban: false).checks == Verify.run(repos: [], oban: false).checks
@@ -94,7 +128,7 @@ defmodule UpstatePhoenix.VerifyTest do
     System.put_env("UPSTATE_HEALTH_TOKEN", String.duplicate("é", 200))
     report = Verify.run(repos: [], oban: false)
     refute report.ok
-    detail = List.last(report.checks).detail
+    detail = List.last(core(report)).detail
     assert detail =~ "400 bytes"
     assert detail =~ "256"
   end
@@ -133,7 +167,7 @@ defmodule UpstatePhoenix.VerifyTest do
     test "a dev run without a token is a note, not a failure, even though deps compile as prod" do
       report = UpstatePhoenix.Verify.run(Mix.Tasks.Upstate.Verify.task_opts(:dev))
       assert report.ok
-      assert [%{status: "note"}] = report.checks
+      assert [%{status: "note"}] = core(report)
     end
   end
 

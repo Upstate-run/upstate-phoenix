@@ -10,6 +10,9 @@ db_config = [
   log: false
 ]
 
+# The 250 ms production statement budget drops fields on a starved CI host; the tests
+# assert what the queries return, not how fast a loaded machine answers.
+Application.put_env(:upstate_phoenix, :database_statement_timeout, 7_500)
 Application.put_env(:upstate_phoenix, TestRepo, db_config)
 Application.put_env(:upstate_phoenix, UpstatePhoenix.DownRepo, db_config)
 

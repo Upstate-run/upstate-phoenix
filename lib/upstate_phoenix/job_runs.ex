@@ -35,6 +35,8 @@ defmodule UpstatePhoenix.JobRuns do
   @top 25
   @prune_every :timer.seconds(30)
   @handler_id "upstate-phoenix-job-runs"
+  # Not a {minute, name} key, so snapshot and prune pass over it.
+  @skipped {:skipped, :names}
 
   # A row is {{minute, name}, count, errors, total_us, bucket_0 .. bucket_11}.
   @count 2
@@ -47,7 +49,11 @@ defmodule UpstatePhoenix.JobRuns do
   @doc "Records one finished run. Never raises."
   def record(name, duration_ms, error?, now \\ System.os_time(:second)) do
     minute = div(now, 60)
-    name = clean_name(name)
+    name = sanitize_name(name)
+
+    if is_nil(name) and :ets.whereis(@table) != :undefined do
+      :ets.update_counter(@table, @skipped, 1, {@skipped, 0})
+    end
 
     if name && :ets.whereis(@table) != :undefined && admit?(minute, name) do
       :ets.update_counter(@table, {minute, name}, [
@@ -135,14 +141,37 @@ defmodule UpstatePhoenix.JobRuns do
 
   defp empty_row(key), do: List.to_tuple([key | List.duplicate(0, 3 + @bucket_count)])
 
-  defp clean_name(name) when is_binary(name) do
+  @doc """
+  A job name as Upstate accepts it: 1 to 200 bytes of word characters and `: # / . -`, so no
+  spaces. Anything else is replaced with `_`; a name that is not text or is empty is `nil` (the
+  run is skipped and counted in `skipped_names/0`) so a batch is never rejected for a name.
+  """
+  def sanitize_name(name) when is_binary(name) do
     name =
-      name |> String.replace(~r/[^A-Za-z0-9_:#\/.\-]/u, "_") |> String.slice(0, @max_name_bytes)
+      name
+      |> String.replace(~r/[^A-Za-z0-9_:#\/.\-]/u, "_")
+      |> String.slice(0, @max_name_bytes)
 
     if name == "", do: nil, else: name
+  rescue
+    _ -> nil
   end
 
-  defp clean_name(_), do: nil
+  def sanitize_name(_name), do: nil
+
+  @doc "How many runs were skipped since boot because their name was missing or empty."
+  def skipped_names do
+    case :ets.whereis(@table) do
+      :undefined ->
+        0
+
+      _ ->
+        case :ets.lookup(@table, @skipped) do
+          [{@skipped, n}] -> n
+          _ -> 0
+        end
+    end
+  end
 
   @doc "Removes minutes older than the retention window."
   def prune(now \\ System.os_time(:second)) do

@@ -28,6 +28,8 @@ defmodule UpstatePhoenix.Verify do
           token_checks(token, plug_opts)
       end
 
+    checks = checks ++ [errors_check(token)]
+
     %{
       reporter: %{name: "upstate_phoenix", version: UpstatePhoenix.version()},
       runtime: %{
@@ -122,6 +124,49 @@ defmodule UpstatePhoenix.Verify do
       "UPSTATE_HEALTH_TOKEN is not set in this environment, so /upstate/health answers 404 and nothing is reported.",
       "Generate a health token in Upstate, set UPSTATE_HEALTH_TOKEN for this environment (for example under env.secret in config/deploy.yml), then deploy."
     )
+  end
+
+  # Error reporting is opt-in on this side and on the Upstate side. This checks only the local
+  # switch, the token and that the scrubber masks a sample secret; it sends nothing.
+  defp errors_check(token) do
+    cond do
+      not UpstatePhoenix.Config.errors_flag?() ->
+        check(
+          "error reporting",
+          "note",
+          "Off. Nothing is sent. Scrubbed error reports and worker job runs are opt-in.",
+          "To opt in, set `config :upstate_phoenix, errors: true` (or UPSTATE_ERRORS=1), then turn on Error reporting for this environment in Upstate."
+        )
+
+      is_nil(token) ->
+        check(
+          "error reporting",
+          "failed",
+          "errors is on but UPSTATE_HEALTH_TOKEN is not set, so nothing is sent.",
+          "Set UPSTATE_HEALTH_TOKEN for this environment, then deploy."
+        )
+
+      not scrubber_ok?() ->
+        check(
+          "error reporting",
+          "failed",
+          "The scrubber did not mask a sample secret, so reporting would be unsafe.",
+          "Report this to Upstate support with the upstate_phoenix version."
+        )
+
+      true ->
+        check(
+          "error reporting",
+          "ok",
+          "On: scrubbed exceptions and worker job runs are sent to #{UpstatePhoenix.Config.reports_url()}. Upstate accepts them only while this environment's Error reporting setting is on.",
+          nil
+        )
+    end
+  end
+
+  defp scrubber_ok? do
+    masked = UpstatePhoenix.Scrubber.message("failed password=hunter2 for " <> "bob" <> "@" <> "example.com")
+    not String.contains?(masked, "hunter2") and not String.contains?(masked, "bob@")
   end
 
   defp configured_check,

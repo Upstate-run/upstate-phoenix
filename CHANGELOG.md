@@ -1,81 +1,15 @@
-# 0.8.0
+# 0.9.0
 
-- Report job runs: a new per-minute `job_runs` section, the same wire shape as `actions`, built from `[:oban, :job, :stop | :exception]` telemetry. It counts the runs of every Oban worker module this VM executed (`count`), how many failed (`errors`: raised, exited or returned an error; cancelled and snoozed runs are not counted) and run-time `duration_buckets`. Upstate attributes the runs to the revision of the container that executed them, so a deploy can be compared job by job. Worker module names only: never arguments, queue names, errors or metadata. At most 200 names per minute, 20 minutes retained, in memory per VM, started with the package's supervised collector.
-- Report the top 25 actions per minute (was 10) and the top 25 job runs, each minute with `dropped`, the number of further actions or workers the cut left out. Servers that predate this keep the first 10. Each of `actions` and `job_runs` is kept to 32 KB of JSON, dropping the oldest minutes first, so a host with several containers stays inside the observer's 256 KiB observation limit. `oban: false` also turns `job_runs` off (it reports `[]`).
-
-# 0.7.0
-
-- Report BEAM and Ecto pool facts: a `beam` section (run queue, schedulers online, scheduler utilization since the previous report, total memory, process count and limit) and an `ecto_pool` section for the first repo (configured pool size and the 95th percentile of connection queue time from the last 256 queries). `scheduler_utilization` is `null` on the first report after boot; `ecto_pool.busy` is always `null` because DBConnection does not expose it. `runtime_tools` is now a dependency application (for `:scheduler`). Each section is read on its own and is `null` if it cannot be read.
-- Add Oban per-queue and per-worker data to `jobs`: `queues` (depth, oldest waiting age and this node's configured concurrency per queue, top 50 by depth), `served_queues` (the queues this node's Oban instance runs) and `classes` (processed, failed and run-time average and maximum per worker module over 5 minutes, top 50). Queue names (120 characters) and worker names (200) are sent; args, errors and meta are never read. Each field is `null` on its own if unreadable.
-
-# 0.6.0
-
-- Report the slowest actions: the same per-minute `actions` rollup the Rails reporter sends, built from `[:phoenix, :router_dispatch, ...]` telemetry. Actions are named `Controller#action` (a LiveView route uses the LiveView module, plus `#live_action`). Database time is summed from Ecto `:query` telemetry in the request process; queries from other processes are not attributed. Top 10 actions per minute, at most 200 names per minute, 20 minutes retained, in memory per VM. Never paths, params, queries or user data. The package now starts a small supervised process (`UpstatePhoenix.Application`) that owns the ETS table and telemetry handlers.
-
-# 0.5.0
-
-- Add `UpstatePhoenix.Verify.main/0`, for releases where `mix` is not available: `bin/<app> eval "UpstatePhoenix.Verify.main()"` prints the report and exits 1 when something needs fixing. It needs only the loaded configuration and does not start the endpoint, repos or Oban.
-- With no `UPSTATE_HEALTH_TOKEN` in a dev or test environment, the check reports a `note` instead of `FAIL`, says this is expected outside production, prints the production command and exits 0. Without a token in production it still fails.
-
-# 0.4.0
-
-- Add `mix upstate.verify`, a read-only check that sends nothing to Upstate and writes nothing (it does not query the database or Oban): disabled or configured, token presence (never the value), reporter and runtime versions, and plug authorization and response. It runs only when invoked and sends nothing to Upstate.
-
-# 0.3.0
-
-- Report the Oban cron schedule and its recent runs in a new `recurring` section, so Upstate
-  can propose a check-in for each recurring worker:
-  - `tasks`: `{key, class_name, schedule}` per `crontab` entry (worker module and cron
-    expression) read from the running Oban instance's `Oban.Cron` / `Oban.Plugins.Cron`
-    config. `@reboot` entries are skipped. `args` and every other option are never read.
-    Every entry is keyed `Worker (expression)`, so a key never depends on position, order or how
-    many other entries the worker has. Editing an expression is a new key; when exactly one
-    accepted entry of a worker is replaced by exactly one new entry of that worker, Upstate
-    moves the accepted check-in to the new key and updates its interval.
-  - `prune_max_age_seconds`: the `Oban.Plugins.Pruner` `max_age` (60 when the plugin has no
-    option), or null with no Pruner or an unreadable value. Below 5 minutes Upstate warns that
-    it can miss runs and holds back missed-run alerts for those check-ins.
-  - Oban Lite and Dolphin keep no finished-job rows, so they send no `recurring` section and
-    nothing is offered.
-  - `runs`: `{key, run_id, started_at, finished_at, result}` (newest 10 finished runs per entry within 24 hours of finishing, plus every run still going at any age), from the cron-inserted rows of `oban_jobs` (`executing` and `retryable` are
-    `running`, `completed` is `success`, `discarded` is `fail`; `cancelled` after a start is `fail`, never-started cancelled is skipped).
-    `run_id` is `oban-<job id>`. The query never selects args, meta (beyond the cron
-    expression), errors, tags or queue names. Reading the shared table reports every node's
-    runs, which `[:oban, :job, ...]` telemetry (this VM only) would not.
-  - A node that does not run the cron plugin sends no `recurring` section, so a web node
-    without cron never makes Upstate think the schedule was emptied.
-  - The schema stays 1 and the section is additive: servers that predate it ignore it.
-
-# 0.2.0
-
-- Report database health in the `database` section, for the first repo on PostgreSQL:
-  - `size_bytes`: `pg_database_size(current_database())` (this database only, not WAL or
-    other databases on the server);
-  - `connections`: `{"in_use", "max"}` (client connections and `max_connections`);
-  - `oldest_transaction_age_seconds` (0 when none is open) and `idle_in_transaction`, for
-    sessions the app's role can see;
-  - `xid_age`: `age(datfrozenxid)` (transaction ID wraparound headroom used);
-  - `replication`: replica replay lag, or the replica count and largest `replay_lag` on a
-    primary where visible; left out otherwise;
-  - `largest_tables`: the 5 largest tables with total size and estimated live/dead rows.
-    Table names and numbers only, never row data.
-- One transaction with a 250ms `SET LOCAL statement_timeout`, each query behind a
-  savepoint, collected concurrently with the migration check. Anything that fails or runs on
-  another adapter is left out; it never changes `database.ok` or the status. The schema stays
-  1 (all fields are additive) and servers that predate them ignore them.
-
-# 0.1.1
-
-- Report unknown migration status when `migrations_paths: []` disables inspection.
-
-# Changelog
-
-## 0.1.0 (unreleased)
-
-- `UpstatePhoenix.Plug` answers `GET /upstate/health` with the Upstate app-health schema 1:
-  version, boot time, Phoenix/Elixir/OTP versions, database reachability and pending
-  migrations, and Oban job counts.
-- Bearer token from `UPSTATE_HEALTH_TOKEN`, compared in constant time. No token configured
-  means 404. A missing or wrong token means 401.
-- `UpstatePhoenix.private_host?/1` for `force_ssl` so the observer's plain-HTTP request to the
-  container's private IP is not redirected.
+- Add opt-in error reporting. Off by default: nothing is queued or sent unless you set `config :upstate_phoenix, errors: true` (or `UPSTATE_ERRORS=1`) and `UPSTATE_HEALTH_TOKEN` is present. Upstate accepts reports only while the environment's Error reporting setting is on (otherwise it answers 403 and the reporter pauses 10 minutes), so turn that on first. Upgrading alone changes nothing.
+- When on, unhandled exceptions from `[:phoenix, :router_dispatch, :exception]` (status 500 and up, exits and throws) and from Oban jobs (`[:oban, :job, :exception]`, and jobs that finish in `failure` or `discard`) are scrubbed and pushed to `POST /ingest/v1/app-reports` as gzip JSON, schema 1, with the health token as the bearer. A batch goes every 10 seconds or at 50 items. Sent: the exception class, the message scrubbed and cut to 1,024 bytes, up to 40 stack frames (path relative to the app root or `gem:<app>`, line, function, in-app flag), the time, the app version and the container's hostname, and the route template, HTTP method, status, user-agent class (`browser`, `mobile`, `bot`, `api_client`), `Controller#action`, request id, or for a job the worker module and the wait before the run. Never request bodies, headers, cookies, query strings, parameter values, job arguments, queue names or local variables.
+- Scrubbing (`UpstatePhoenix.Scrubber`) masks the values of keys in `config :phoenix, :filter_parameters` and `config :upstate_phoenix, :filter_parameters` plus built-in credential words, URL credentials, bearer and basic authorization values, JWTs, well-known API key prefixes, email addresses, card-like numbers and long hex or base64 runs.
+- The reporter never raises into your app or blocks a request or job: a bounded queue (500 items, oldest dropped and counted), at most 200 items per minute per VM, one request at a time in a supervised task. It honours the server: 429 and 503 wait `Retry-After` with doubling backoff up to 10 minutes, 401 and an unsupported schema stop reporting until the VM restarts, 403 pauses 10 minutes, 413 splits the batch.
+- A worker-only node (`config :upstate_phoenix, role: "job"`, or a VM that has served no Phoenix action) also sends each closed minute of its `job_runs` once, so a separate worker container reaches the deploy verdict. Web containers keep reporting `job_runs` through the polled health endpoint.
+- `mix upstate.verify` gains an `error reporting` check: a note while off, ok when on with a token, a failure when on without a token or if the scrubber does not mask a sample secret. It sends nothing.
+- New config keys: `errors`, `url` (default `https://upstate.cloud`), `role`, `otp_app` (for the in-app flag), `filter_parameters`. `:inets`, `:ssl` and `:public_key` are now dependency applications (the reporter uses `:httpc`).
+- Fix `database.oldest_transaction_age_seconds` being left out when another session's transaction began after the reporter's own: the age is now never negative.
+- An in-flight error report is stopped with the reporter instead of outliving it, and a report reads its configuration when it is launched.
+- Identical errors waiting to be sent (same kind, class, scrubbed message and top in-app frames, within the same hour) are folded into one item with `errors[].count`, instead of one item each. Over the 200-per-minute cap a repeat of an error already waiting still raises its count; only a new error over the cap is counted in `dropped.errors`, which Upstate treats as informational.
+- Job names are validated to the contract (1 to 200 characters of letters, digits, `_`, `:`, `#`, `/`, `.` and `-`, no spaces) before they are reported, in `job_runs` and in an error's `worker`: other characters become `_`, and a run with no usable name is skipped and counted (`UpstatePhoenix.JobRuns.skipped_names/0`), so a batch is never rejected for a job name.
+- Every error report carries a `batch_id` (a UUID). A retry after a 503, a 429 or a transport error resends the same body under the same id, so a request whose 202 was lost is not counted or billed twice; the next batch is held back until it is delivered. A half made by a 413 split gets its own new id.
+- Fix the scrubber leaving a sensitive value unredacted when it sat inside escaped JSON (for example `{\"password\":\"a b c\"}` inside a message): the whole value is now masked in escaped and plain JSON, including values with spaces and escaped quotes.

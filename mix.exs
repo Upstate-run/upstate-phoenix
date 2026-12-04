@@ -1,7 +1,7 @@
 defmodule UpstatePhoenix.MixProject do
   use Mix.Project
 
-  @version "0.8.0"
+  @version "0.9.0"
   @docs_url "https://upstate.cloud/docs/phoenix"
 
   def project do
@@ -13,7 +13,7 @@ defmodule UpstatePhoenix.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
       description:
-        "Phoenix app health for Upstate: boot facts, pending migrations, database size, Oban job counts, cron schedule runs and the slowest actions. Never job arguments.",
+        "Phoenix app health for Upstate: boot facts, pending migrations, database size, Oban job counts, cron schedule runs and the slowest actions. Opt-in scrubbed error reports. Never job arguments.",
       package: package(),
       docs: [main: "readme", extras: ["README.md", "CHANGELOG.md"]],
       source_url: @docs_url
@@ -21,7 +21,10 @@ defmodule UpstatePhoenix.MixProject do
   end
 
   def application do
-    [extra_applications: [:logger, :runtime_tools], mod: {UpstatePhoenix.Application, []}]
+    [
+      extra_applications: [:logger, :runtime_tools, :inets, :ssl, :public_key],
+      mod: {UpstatePhoenix.Application, []}
+    ]
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]

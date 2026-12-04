@@ -2,7 +2,7 @@
 
 Phoenix app health for [Upstate](https://upstate.cloud): boot facts, pending migrations, database health and Oban jobs. Counts only.
 
-The package adds one Plug that answers `GET /upstate/health`. Upstate's host observer reads it from inside your server, over your private Docker network, every minute. Nothing else is installed, and nothing is sent anywhere by the package itself.
+The package adds one Plug that answers `GET /upstate/health`. Upstate's host observer reads it from inside your server, over your private Docker network, every minute. Nothing else is installed, and nothing is sent anywhere by the package itself unless you opt in to error reporting (below).
 
 It is the Phoenix counterpart of the [`upstate-rails`](https://github.com/Upstate-run/upstate-rails) gem and answers the same schema 1 response, so Upstate needs nothing new on the server side.
 
@@ -22,7 +22,7 @@ It is the Phoenix counterpart of the [`upstate-rails`](https://github.com/Upstat
 
 ## What is never sent
 
-No params, URLs or paths, SQL, row data, IP addresses, user agents, headers, cookies, job arguments, job errors, migration names, exception classes or messages, logs, or traces. The Rails-only sections of the schema (`rails`, `ruby`, `puma`, `active_record_pool`, `cache`) are left out.
+No params, URLs or paths, SQL, row data, IP addresses, raw user agents, headers, cookies, job arguments, migration names, logs, or traces. Exception classes, messages and stack frames are sent only if you opt in to error reporting (see below), scrubbed. The Rails-only sections of the schema (`rails`, `ruby`, `puma`, `active_record_pool`, `cache`) are left out.
 
 ## Install
 
@@ -75,6 +75,35 @@ config :upstate_phoenix,
 
 - `repos` entries can also be `{MyApp.Repo, migrations_paths: ["priv/repo/migrations"]}` when migrations live somewhere other than Ecto's default.
 - The token is read from `UPSTATE_HEALTH_TOKEN` at request time. You can also set `config :upstate_phoenix, token: ...` in `config/runtime.exs`.
+
+## Error reporting (opt-in)
+
+Off by default. Your app queues and sends nothing until its own switch is on, and Upstate accepts nothing until the environment's switch is on. Turn them on in this order:
+
+1. In Upstate: turn on **Error reporting** for the environment (project Settings, owner or admin).
+2. In your app: `config :upstate_phoenix, errors: true` (or `UPSTATE_ERRORS=1`). `UPSTATE_HEALTH_TOKEN` must be set.
+
+The app switch alone starts sending from your server; Upstate then answers 403 and discards the batch, and the reporter pauses for 10 minutes. So switch Upstate on first.
+
+```elixir
+# config/runtime.exs
+config :upstate_phoenix,
+  errors: true,
+  otp_app: :my_app,                 # marks your own stack frames as in-app
+  filter_parameters: ["ssn", "iban"], # added to config :phoenix, :filter_parameters
+  role: "job"                       # optional: "web" or "job"; a "job" node also sends its job runs
+  # url: "https://upstate.cloud"    # default
+```
+
+Unhandled exceptions from Phoenix requests (status 500 and up) and Oban jobs are sent to `POST /ingest/v1/app-reports` from your server, as gzip JSON with the health token as the bearer, every 10 seconds or 50 items.
+
+**Sent:** exception class; message scrubbed and cut to 1,024 bytes; up to 40 stack frames (relative path or `gem:<app>`, line, function, in-app flag); time; app version and container hostname; route template, HTTP method, status, user-agent class, `Controller#action`, request id; for a job the worker module and queue wait; and on a worker-only node the per-minute job-run counts and duration buckets.
+
+**Never sent:** request bodies, headers, cookies, query strings, parameter values, user ids or emails, job arguments, queue names, local variables, environment variables, source lines or raw user agents.
+
+**Scrubbing** happens in your app before anything is queued: values of keys in `filter_parameters` (Phoenix's and this package's, plus built-in credential words), URL credentials, bearer and basic authorization values, JWTs, API key prefixes, email addresses, card-like numbers, and hex or base64 runs of 20 or more characters become `[FILTERED]`. Upstate scrubs again on arrival. Scrubbing is best effort: do not put secrets in exception messages.
+
+The reporter never raises into your app or blocks a request or job. It keeps at most 500 unsent items in memory and queues 200 new errors per minute per VM. Identical errors (same class, message and top in-app frames) waiting to be sent are folded into one item with a `count`, and over the per-minute limit a repeat of an error already waiting still raises that count, so repeats stay accurate; only a new error over the limit is dropped. `mix upstate.verify` shows whether it is on and sends nothing.
 
 ## Kamal secrets
 

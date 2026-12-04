@@ -22,12 +22,18 @@ defmodule UpstatePhoenix.DatabaseStats do
 
   @statement_timeout 250
 
+  # 250 ms in production. Read at call time so the package's own tests can raise it on a
+  # loaded machine (`config :upstate_phoenix, :database_statement_timeout`, not documented
+  # for apps).
+  defp statement_timeout,
+    do: Application.get_env(:upstate_phoenix, :database_statement_timeout, @statement_timeout)
+
   @summary """
   SELECT
     pg_database_size(current_database()),
     (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'),
     current_setting('max_connections')::int,
-    COALESCE((SELECT floor(extract(epoch FROM now() - min(xact_start)))::bigint
+    COALESCE((SELECT GREATEST(floor(extract(epoch FROM now() - min(xact_start))), 0)::bigint
               FROM pg_stat_activity
               WHERE datname = current_database() AND xact_start IS NOT NULL
                 AND pid <> pg_backend_pid() AND backend_type = 'client backend'), 0),
@@ -75,14 +81,14 @@ defmodule UpstatePhoenix.DatabaseStats do
             repo.query!("RELEASE SAVEPOINT upstate_database_stats_collection", [], log: false)
           end
         end,
-        timeout: @statement_timeout * 4
+        timeout: statement_timeout() * 4
       )
 
     stats
   end
 
   defp collect_in_transaction(repo) do
-    repo.query!("SET LOCAL statement_timeout = #{@statement_timeout}", [], log: false)
+    repo.query!("SET LOCAL statement_timeout = #{statement_timeout()}", [], log: false)
 
     summary = guarded(repo, @summary, "s1")
     tables = guarded(repo, @tables, "s2")
@@ -99,7 +105,7 @@ defmodule UpstatePhoenix.DatabaseStats do
   defp guarded(repo, sql, savepoint) do
     repo.query!("SAVEPOINT #{savepoint}", [], log: false)
 
-    case repo.query(sql, [], log: false, timeout: @statement_timeout * 2) do
+    case repo.query(sql, [], log: false, timeout: statement_timeout() * 2) do
       {:ok, %{rows: rows}} ->
         rows
 
