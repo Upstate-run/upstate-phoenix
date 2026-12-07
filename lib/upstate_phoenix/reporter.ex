@@ -2,7 +2,9 @@ defmodule UpstatePhoenix.Reporter do
   @moduledoc """
   Batches scrubbed error items (and, on worker-only nodes, closed minutes of `job_runs`) and
   pushes them to Upstate's `POST /ingest/v1/app-reports`. Idle unless error reporting is on
-  (`UpstatePhoenix.Config.errors_enabled?/0`).
+  (`UpstatePhoenix.Config.errors_enabled?/0`): forced on, or auto with Upstate's Error
+  reporting setting on (`UpstatePhoenix.Settings`). While it is off nothing is queued, and
+  what was queued is discarded.
 
   ## Never in the way
 
@@ -26,7 +28,8 @@ defmodule UpstatePhoenix.Reporter do
 
     * 202: done. 400, 415 and 422 `invalid_report`: the batch is dropped, not retried.
     * 401 and 422 `unsupported_schema`: stop until the VM restarts.
-    * 403 `reporting_disabled`: drop the batch and pause 10 minutes.
+    * 403 `reporting_disabled`: drop the batch and pause 10 minutes (in auto, also stop
+      capturing until the next settings check).
     * 413: split the batch in two and send each half once.
     * 429: wait `Retry-After`, doubling on consecutive failures up to 10 minutes.
     * 503 and transport errors: retry the same batch after `Retry-After` (10 s) with backoff.
@@ -164,7 +167,9 @@ defmodule UpstatePhoenix.Reporter do
 
   @impl true
   def handle_continue(:start, state) do
-    if Config.errors_enabled?() do
+    # Forced on or auto: the handlers attach and each one checks `errors_enabled?/0` per event,
+    # so nothing is captured while Upstate has error reporting off.
+    if Config.errors_possible?() do
       UpstatePhoenix.Errors.attach()
       {:noreply, schedule(state)}
     else
@@ -233,7 +238,9 @@ defmodule UpstatePhoenix.Reporter do
 
   @impl true
   def handle_info(:tick, state) do
-    state = start_flush(%{state | timer: nil})
+    state = %{state | timer: nil}
+    # Off in Upstate (or the switch turned off): nothing stays queued.
+    state = if Config.errors_enabled?(), do: start_flush(state), else: discard_all(state)
     {:noreply, schedule(state)}
   end
 
@@ -261,6 +268,23 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   def terminate(_reason, _state), do: :ok
+
+  defp discard_all(%{in_flight: nil} = state) do
+    _ = drained_drops()
+
+    %{
+      state
+      | queue: :queue.new(),
+        size: 0,
+        keys: %{},
+        dropped: 0,
+        pending: nil,
+        failures: 0,
+        not_before: nil
+    }
+  end
+
+  defp discard_all(state), do: state
 
   defp schedule(%{stopped: true} = state), do: state
 
@@ -585,7 +609,8 @@ defmodule UpstatePhoenix.Reporter do
     end
   end
 
-  defp ssl_opts("https://" <> _ = url) do
+  @doc false
+  def ssl_opts("https://" <> _ = url) do
     host = url |> URI.parse() |> Map.fetch!(:host) |> String.to_charlist()
 
     if function_exported?(:public_key, :cacerts_get, 0) do
@@ -604,7 +629,7 @@ defmodule UpstatePhoenix.Reporter do
     end
   end
 
-  defp ssl_opts(_url), do: []
+  def ssl_opts(_url), do: []
 
   defp header(headers, name) do
     Enum.find_value(headers, fn {key, value} ->
@@ -628,7 +653,14 @@ defmodule UpstatePhoenix.Reporter do
   defp finish(state, flight, result) do
     outcome = outcome(result)
     state = apply_outcome(state, flight, outcome)
-    state = next_part(%{state | in_flight: nil}, flight, outcome)
+    state = %{state | in_flight: nil}
+
+    # Reporting went off while the request was in flight: no further part is sent and nothing
+    # stays queued.
+    state =
+      if Config.errors_enabled?(),
+        do: next_part(state, flight, outcome),
+        else: discard_all(state)
 
     # A caller waiting in `flush/1` is answered once the last part of the batch has been
     # attempted: the wait passes on to a follow-up part (a split half) if one was started.
@@ -676,6 +708,8 @@ defmodule UpstatePhoenix.Reporter do
         cancel(%{state | stopped: true, queue: :queue.new(), size: 0, keys: %{}, pending: nil})
 
       {:pause, seconds} ->
+        # `reporting_disabled`: in auto the app stops capturing until Upstate says it is on.
+        if status == 403 and Config.errors_mode() == :auto, do: UpstatePhoenix.Settings.turn_off()
         %{state | not_before: now + seconds, failures: 0, last_job_minute: advance(state, flight)}
 
       # Too big: the halves are sent next and the cursor moves only when the half

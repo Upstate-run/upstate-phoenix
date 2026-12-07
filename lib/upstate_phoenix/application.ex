@@ -9,6 +9,7 @@ defmodule UpstatePhoenix.Application do
         UpstatePhoenix.Actions,
         UpstatePhoenix.JobRuns,
         {Task.Supervisor, name: UpstatePhoenix.TaskSupervisor},
+        UpstatePhoenix.Settings,
         UpstatePhoenix.Reporter
       ],
       strategy: :one_for_one,

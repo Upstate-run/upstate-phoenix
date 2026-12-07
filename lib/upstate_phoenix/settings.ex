@@ -1,0 +1,254 @@
+defmodule UpstatePhoenix.Settings do
+  @moduledoc """
+  Asks Upstate whether Error reporting is on for this environment, so an app needs no error
+  switch of its own. Used only while the app switch is unset (`:auto`, see
+  `UpstatePhoenix.Config.errors_mode/0`); a forced-on or forced-off app never asks.
+
+  `GET /ingest/v1/app-reports/settings` with the health token answers
+  `{"errors": "off" | "counts" | "details", "check_after": 300}`.
+
+    * The answer starts as `off`. The first check runs shortly after boot in a supervised task,
+      so boot and requests never wait for it; then it repeats every `check_after` seconds
+      (plus or minus 10%).
+    * Nothing is captured, queued or sent while the last answer is `off`.
+    * A failed check (transport error, 5xx, 429, an unreadable answer) keeps the last answer
+      and retries after 60 seconds, doubling up to `check_after`.
+    * 401, 403 and 404 (an older Upstate without this endpoint, or a token it does not know yet)
+      leave the answer `off` and ask again after 15 minutes.
+    * A push answered 403 `reporting_disabled` turns the answer `off` until the next check
+      (`turn_off/0`).
+
+  The token is sent only as the bearer. Nothing from the answer is logged.
+  """
+
+  use GenServer
+
+  alias UpstatePhoenix.Config
+
+  @table :upstate_phoenix_settings
+  @default_check_after 300
+  @min_check_after 60
+  @max_check_after 3_600
+  @retry_base 60
+  @rejected_wait 900
+  @first_check_ms 2_000
+  @request_timeout 10_000
+
+  def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "The last answer: `:off`, `:counts` or `:details`. `:off` when nothing was asked."
+  def mode do
+    case :ets.lookup(@table, :mode) do
+      [{:mode, mode}] -> mode
+      _ -> :off
+    end
+  rescue
+    ArgumentError -> :off
+  end
+
+  @doc "Whether the last answer allows capturing and sending."
+  def active?, do: mode() in [:counts, :details]
+
+  @doc "Turns the answer `off` until the next check (a push answered `reporting_disabled`)."
+  def turn_off do
+    :ets.insert(@table, {:mode, :off})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc false
+  # Asks now (tests); returns after the answer is applied.
+  def check_now(timeout \\ 15_000), do: GenServer.call(__MODULE__, :check_now, timeout)
+
+  @doc false
+  def state, do: GenServer.call(__MODULE__, :state)
+
+  @doc false
+  # What to do with an answer: `{:mode, mode, check_after}`, `:rejected` or `:failed`.
+  def classify(200, body) do
+    with {:ok, %{"errors" => value} = map} when value in ["off", "counts", "details"] <-
+           UpstatePhoenix.JSON.decode(body) do
+      {:mode, String.to_existing_atom(value), check_after(map["check_after"])}
+    else
+      _ -> :failed
+    end
+  rescue
+    _ -> :failed
+  end
+
+  def classify(status, _body) when status in [401, 403, 404], do: :rejected
+  def classify(_status, _body), do: :failed
+
+  defp check_after(n) when is_integer(n),
+    do: n |> max(@min_check_after) |> min(@max_check_after)
+
+  defp check_after(_), do: @default_check_after
+
+  @doc false
+  # Plus or minus 10%.
+  def jitter(seconds) do
+    spread = max(div(seconds, 10), 1)
+    seconds - spread + :rand.uniform(2 * spread + 1) - 1
+  end
+
+  ## Server
+
+  @impl true
+  def init(_opts) do
+    :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
+    :ets.insert(@table, {:mode, :off})
+
+    {:ok,
+     %{in_flight: nil, timer: nil, failures: 0, check_after: @default_check_after, waiter: nil},
+     {:continue, :start}}
+  end
+
+  @impl true
+  def handle_continue(:start, state) do
+    if Config.errors_mode() == :auto and not is_nil(Config.token()) do
+      {:noreply, schedule(state, first_check_ms())}
+    else
+      {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_call(:state, _from, state),
+    do: {:reply, Map.take(state, [:failures, :check_after]) |> Map.put(:mode, mode()), state}
+
+  def handle_call(:check_now, from, %{in_flight: nil} = state) do
+    {:noreply, start_check(%{cancel(state) | waiter: from})}
+  end
+
+  def handle_call(:check_now, from, state), do: {:noreply, %{state | waiter: from}}
+
+  @impl true
+  def handle_info(:check, state), do: {:noreply, start_check(%{state | timer: nil})}
+
+  def handle_info({ref, result}, %{in_flight: %{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish(state, result)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{in_flight: %{ref: ref}} = state),
+    do: {:noreply, finish(state, {:error, :crashed})}
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, %{in_flight: %{pid: pid}}) when is_pid(pid) do
+    Task.Supervisor.terminate_child(UpstatePhoenix.TaskSupervisor, pid)
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  defp first_check_ms,
+    do: Application.get_env(:upstate_phoenix, :settings_first_check_ms, @first_check_ms)
+
+  defp schedule(state, ms), do: %{state | timer: Process.send_after(self(), :check, ms)}
+
+  defp cancel(%{timer: nil} = state), do: state
+
+  defp cancel(%{timer: timer} = state) do
+    Process.cancel_timer(timer)
+    %{state | timer: nil}
+  end
+
+  # Settings are read here, in the server, when the request starts; the task only transmits.
+  defp start_check(state) do
+    cond do
+      Config.errors_mode() != :auto or is_nil(Config.token()) ->
+        # Switched off or token gone since boot: nothing is asked, and nothing is allowed.
+        turn_off()
+        reply(state)
+
+      true ->
+        request = %{
+          url: Config.settings_url(),
+          headers: [
+            {~c"authorization", String.to_charlist("Bearer " <> Config.token())},
+            {~c"accept", ~c"application/json"},
+            {~c"user-agent", String.to_charlist("upstate-phoenix/" <> UpstatePhoenix.version())}
+          ],
+          transport: transport()
+        }
+
+        task =
+          Task.Supervisor.async_nolink(UpstatePhoenix.TaskSupervisor, fn -> transmit(request) end)
+
+        %{state | in_flight: %{ref: task.ref, pid: task.pid}}
+    end
+  rescue
+    _ -> finish(%{state | in_flight: nil}, {:error, :start})
+  end
+
+  defp reply(%{waiter: nil} = state), do: state
+
+  defp reply(%{waiter: waiter} = state) do
+    GenServer.reply(waiter, :ok)
+    %{state | waiter: nil}
+  end
+
+  defp transport do
+    case Application.get_env(:upstate_phoenix, :settings_transport) do
+      fun when is_function(fun, 2) -> fun
+      _ -> &http_get/2
+    end
+  end
+
+  defp transmit(%{url: url, headers: headers, transport: transport}) do
+    transport.(url, headers)
+  rescue
+    error -> {:error, error.__struct__}
+  catch
+    kind, _ -> {:error, kind}
+  end
+
+  defp http_get(url, headers) do
+    _ = Application.ensure_all_started(:inets)
+    _ = Application.ensure_all_started(:ssl)
+
+    http_opts =
+      [timeout: @request_timeout, connect_timeout: 5_000, autoredirect: false] ++
+        UpstatePhoenix.Reporter.ssl_opts(url)
+
+    case :httpc.request(:get, {String.to_charlist(url), headers}, http_opts, body_format: :binary) do
+      {:ok, {{_, status, _}, _headers, body}} -> {:ok, status, body}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp finish(state, result) do
+    state = %{state | in_flight: nil}
+
+    outcome =
+      case result do
+        {:ok, status, body} -> classify(status, body)
+        _ -> :failed
+      end
+
+    state =
+      case outcome do
+        {:mode, mode, check_after} ->
+          :ets.insert(@table, {:mode, mode})
+          schedule(%{state | failures: 0, check_after: check_after}, ms(check_after))
+
+        :rejected ->
+          :ets.insert(@table, {:mode, :off})
+          schedule(%{state | failures: 0}, ms(@rejected_wait))
+
+        :failed ->
+          failures = state.failures + 1
+          wait = min(@retry_base * Integer.pow(2, min(failures - 1, 10)), state.check_after)
+          schedule(%{state | failures: failures}, ms(wait))
+      end
+
+    reply(state)
+  end
+
+  defp ms(seconds), do: jitter(seconds) * 1_000
+end

@@ -1,3 +1,11 @@
+# 0.9.1
+
+- Error reports need one switch, in Upstate. Upgrade, set `UPSTATE_HEALTH_TOKEN`, and turn on **Error reporting** for the environment in Upstate. Within about five minutes the app starts sending; no app setting is needed. Your app captures, queues and sends nothing while Error reporting is off in Upstate.
+- When `errors` and `UPSTATE_ERRORS` are unset (auto), the app asks `GET /ingest/v1/app-reports/settings` with the health token, in a supervised task after boot and then about every five minutes (plus or minus 10%), and never blocks boot, a request or a job. A failed check keeps the last answer and retries; a 401, 403 or 404 (for example from an older Upstate) leaves reporting off and asks again after 15 minutes. A report answered 403 `reporting_disabled` stops capture until the next check. Turning Error reporting off in Upstate discards anything still queued.
+- `config :upstate_phoenix, errors: false` or `UPSTATE_ERRORS=0` keeps it off: nothing is captured and the app never asks. `errors: true` or `UPSTATE_ERRORS=1` still forces it on without asking, as in 0.9.0.
+- `mix upstate.verify` shows the app switch (auto, on or off) in the `error reporting` check. In auto it says the app asks Upstate. It sends and asks nothing.
+- Fix the slowest-actions error count: an action counts as an error only when its response is 5xx. An exception Phoenix answers with a 4xx (for example `Ecto.NoResultsError` or `Phoenix.Router.NoRouteError`, both 404) is no longer counted, so the Health tab no longer shows a server error that never happened. Other exceptions, exits and throws still count.
+
 # 0.9.0
 
 - Add opt-in error reporting. Off by default: nothing is queued or sent unless you set `config :upstate_phoenix, errors: true` (or `UPSTATE_ERRORS=1`) and `UPSTATE_HEALTH_TOKEN` is present. Upstate accepts reports only while the environment's Error reporting setting is on (otherwise it answers 403 and the reporter pauses 10 minutes), so turn that on first. Upgrading alone changes nothing.

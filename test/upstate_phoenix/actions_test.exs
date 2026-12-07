@@ -1,6 +1,10 @@
 defmodule UpstatePhoenix.ActionsTest do
   use ExUnit.Case, async: false
 
+  defmodule NotFoundError do
+    defexception [:message, plug_status: 404]
+  end
+
   alias UpstatePhoenix.Actions
 
   # 2026-01-01 12:00:00 UTC is a minute boundary.
@@ -174,6 +178,36 @@ defmodule UpstatePhoenix.ActionsTest do
       dispatch(%{plug: PostController, plug_opts: :show, conn: %Plug.Conn{status: 404}})
 
       assert [%{count: 3, errors: 2}] = rows()
+    end
+
+    test "an exception that becomes a 404 is not an error; a 500 one is" do
+      metadata = %{plug: PostController, plug_opts: :show, conn: %Plug.Conn{status: 200}}
+
+      raise_in_dispatch = fn reason ->
+        :telemetry.execute([:phoenix, :router_dispatch, :start], %{system_time: 0}, metadata)
+
+        :telemetry.execute(
+          [:phoenix, :router_dispatch, :exception],
+          %{duration: 1_000_000},
+          Map.merge(metadata, %{kind: :error, reason: reason, stacktrace: []})
+        )
+      end
+
+      raise_in_dispatch.(%NotFoundError{message: "none"})
+      raise_in_dispatch.(%NotFoundError{message: "no route"})
+
+      wrapped = fn reason ->
+        %Plug.Conn.WrapperError{conn: %Plug.Conn{}, kind: :error, reason: reason, stack: []}
+      end
+
+      raise_in_dispatch.(wrapped.(%NotFoundError{message: "wrapped"}))
+      assert [%{count: 3, errors: 0}] = rows()
+
+      raise_in_dispatch.(wrapped.(%RuntimeError{message: "wrapped boom"}))
+      assert [%{count: 4, errors: 1}] = rows()
+
+      raise_in_dispatch.(%RuntimeError{message: "boom"})
+      assert [%{count: 5, errors: 2}] = rows()
     end
 
     test "database time from the request process is attributed; other time is not" do

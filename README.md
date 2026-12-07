@@ -78,17 +78,20 @@ config :upstate_phoenix,
 
 ## Error reporting (opt-in)
 
-Off by default. Your app queues and sends nothing until its own switch is on, and Upstate accepts nothing until the environment's switch is on. Turn them on in this order:
+Off until you turn it on in Upstate. Your app captures, queues and sends nothing while Error reporting is off in Upstate. To use it:
 
-1. In Upstate: turn on **Error reporting** for the environment (project Settings, owner or admin).
-2. In your app: `config :upstate_phoenix, errors: true` (or `UPSTATE_ERRORS=1`). `UPSTATE_HEALTH_TOKEN` must be set.
+1. Upgrade to `upstate_phoenix` 0.9.1 or later and set `UPSTATE_HEALTH_TOKEN`.
+2. In Upstate, turn on **Error reporting** for the environment (project Settings, owner or admin).
 
-The app switch alone starts sending from your server; Upstate then answers 403 and discards the batch, and the reporter pauses for 10 minutes. So switch Upstate on first.
+Within about five minutes your app starts sending. It asks Upstate in the background (`GET /ingest/v1/app-reports/settings`, with the health token) after boot and then about every five minutes, so turning it off in Upstate stops capture within the same time. Nothing waits on that request.
+
+To keep error reporting off in an app whatever Upstate says, set `config :upstate_phoenix, errors: false` (or `UPSTATE_ERRORS=0`): nothing is captured and the app never asks. `errors: true` (or `UPSTATE_ERRORS=1`) still forces it on without asking; Upstate still accepts reports only while Error reporting is on for the environment.
+
+Optional settings:
 
 ```elixir
 # config/runtime.exs
 config :upstate_phoenix,
-  errors: true,
   otp_app: :my_app,                 # marks your own stack frames as in-app
   filter_parameters: ["ssn", "iban"], # added to config :phoenix, :filter_parameters
   role: "job"                       # optional: "web" or "job"; a "job" node also sends its job runs
@@ -103,7 +106,7 @@ Unhandled exceptions from Phoenix requests (status 500 and up) and Oban jobs are
 
 **Scrubbing** happens in your app before anything is queued: values of keys in `filter_parameters` (Phoenix's and this package's, plus built-in credential words), URL credentials, bearer and basic authorization values, JWTs, API key prefixes, email addresses, card-like numbers, and hex or base64 runs of 20 or more characters become `[FILTERED]`. Upstate scrubs again on arrival. Scrubbing is best effort: do not put secrets in exception messages.
 
-The reporter never raises into your app or blocks a request or job. It keeps at most 500 unsent items in memory and queues 200 new errors per minute per VM. Identical errors (same class, message and top in-app frames) waiting to be sent are folded into one item with a `count`, and over the per-minute limit a repeat of an error already waiting still raises that count, so repeats stay accurate; only a new error over the limit is dropped. `mix upstate.verify` shows whether it is on and sends nothing.
+The reporter never raises into your app or blocks a request or job. It keeps at most 500 unsent items in memory and queues 200 new errors per minute per VM. Identical errors (same class, message and top in-app frames) waiting to be sent are folded into one item with a `count`, and over the per-minute limit a repeat of an error already waiting still raises that count, so repeats stay accurate; only a new error over the limit is dropped. `mix upstate.verify` shows the app switch (auto, on or off) and sends nothing.
 
 ## Kamal secrets
 

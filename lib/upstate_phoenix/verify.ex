@@ -126,16 +126,27 @@ defmodule UpstatePhoenix.Verify do
     )
   end
 
-  # Error reporting is opt-in on this side and on the Upstate side. This checks only the local
-  # switch, the token and that the scrubber masks a sample secret; it sends nothing.
+  # The app switch is `auto` (Upstate's Error reporting setting decides), `on` (forced) or
+  # `off`. This checks only that switch, the token and that the scrubber masks a sample secret;
+  # it sends nothing and asks Upstate nothing.
   defp errors_check(token) do
+    mode = UpstatePhoenix.Config.errors_mode()
+
     cond do
-      not UpstatePhoenix.Config.errors_flag?() ->
+      mode == :off ->
         check(
           "error reporting",
           "note",
-          "Off. Nothing is sent. Scrubbed error reports and worker job runs are opt-in.",
-          "To opt in, set `config :upstate_phoenix, errors: true` (or UPSTATE_ERRORS=1), then turn on Error reporting for this environment in Upstate."
+          "Off for this app (errors: false or UPSTATE_ERRORS=0). Nothing is captured or sent, and this app never asks Upstate.",
+          "To let Upstate decide, remove `errors: false` and UPSTATE_ERRORS, then turn on Error reporting for this environment in Upstate."
+        )
+
+      is_nil(token) and mode == :auto ->
+        check(
+          "error reporting",
+          "note",
+          "Auto, but UPSTATE_HEALTH_TOKEN is not set, so nothing is captured, sent or asked.",
+          "Set UPSTATE_HEALTH_TOKEN for this environment, then turn on Error reporting for it in Upstate."
         )
 
       is_nil(token) ->
@@ -154,18 +165,30 @@ defmodule UpstatePhoenix.Verify do
           "Report this to Upstate support with the upstate_phoenix version."
         )
 
+      mode == :auto ->
+        check(
+          "error reporting",
+          "ok",
+          "Auto: this app asks #{UpstatePhoenix.Config.settings_url()} about every five minutes and captures and sends scrubbed exceptions and worker job runs only while Error reporting is on for this environment in Upstate. This check sends nothing.",
+          nil
+        )
+
       true ->
         check(
           "error reporting",
           "ok",
-          "On: scrubbed exceptions and worker job runs are sent to #{UpstatePhoenix.Config.reports_url()}. Upstate accepts them only while this environment's Error reporting setting is on.",
+          "On (errors: true or UPSTATE_ERRORS=1): scrubbed exceptions and worker job runs are sent to #{UpstatePhoenix.Config.reports_url()} without asking Upstate. Upstate accepts them only while this environment's Error reporting setting is on.",
           nil
         )
     end
   end
 
   defp scrubber_ok? do
-    masked = UpstatePhoenix.Scrubber.message("failed password=hunter2 for " <> "bob" <> "@" <> "example.com")
+    masked =
+      UpstatePhoenix.Scrubber.message(
+        "failed password=hunter2 for " <> "bob" <> "@" <> "example.com"
+      )
+
     not String.contains?(masked, "hunter2") and not String.contains?(masked, "bob@")
   end
 

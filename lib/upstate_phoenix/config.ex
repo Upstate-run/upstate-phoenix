@@ -20,40 +20,60 @@ defmodule UpstatePhoenix.Config do
   end
 
   @doc """
-  Whether error reporting is on for this node: `config :upstate_phoenix, errors: true` or
-  `UPSTATE_ERRORS=1` (or `true`), and a health token present. Off by default; nothing is
-  queued or sent otherwise. Upstate additionally accepts reports only while the
-  environment's Error reporting setting is on.
+  The app's own error reporting switch: `:on` (`config :upstate_phoenix, errors: true` or
+  `UPSTATE_ERRORS=1`/`true`), `:off` (`errors: false` or `UPSTATE_ERRORS=0`/`false`) or `:auto`
+  (neither set, the default: Upstate's per-environment Error reporting setting decides).
   """
-  def errors_enabled? do
-    flag? =
-      case Application.get_env(:upstate_phoenix, :errors) do
-        nil -> System.get_env("UPSTATE_ERRORS") in ["1", "true", "TRUE", "True"]
-        value -> value == true
-      end
-
-    flag? and not is_nil(token())
-  end
-
-  @doc "The reporter flag alone, without the token check."
-  def errors_flag? do
+  def errors_mode do
     case Application.get_env(:upstate_phoenix, :errors) do
-      nil -> System.get_env("UPSTATE_ERRORS") in ["1", "true", "TRUE", "True"]
-      value -> value == true
+      true -> :on
+      false -> :off
+      nil -> env_mode(System.get_env("UPSTATE_ERRORS"))
+      _other -> :off
     end
   end
+
+  defp env_mode(value) when is_binary(value) do
+    case value |> String.trim() |> String.downcase() do
+      v when v in ["1", "true"] -> :on
+      v when v in ["0", "false"] -> :off
+      _ -> :auto
+    end
+  end
+
+  defp env_mode(_), do: :auto
+
+  @doc """
+  Whether anything may be captured, queued or sent right now: a health token is present and
+  either the switch is forced on, or it is auto and Upstate last said Error reporting is on
+  for this environment (`UpstatePhoenix.Settings`). Nothing is captured while it is off in
+  Upstate, and an app that is off never asks.
+  """
+  def errors_enabled? do
+    case {errors_mode(), is_nil(token())} do
+      {_, true} -> false
+      {:on, false} -> true
+      {:auto, false} -> UpstatePhoenix.Settings.active?()
+      {:off, false} -> false
+    end
+  end
+
+  @doc "Whether reporting could ever turn on: not switched off and a token is present."
+  def errors_possible?, do: errors_mode() != :off and not is_nil(token())
 
   @default_url "https://upstate.cloud"
 
   @doc "The app-reports endpoint: `config :upstate_phoenix, url:` (default #{@default_url}) plus the ingest path."
-  def reports_url do
-    base =
-      case Application.get_env(:upstate_phoenix, :url) || System.get_env("UPSTATE_URL") do
-        url when is_binary(url) and url != "" -> String.trim_trailing(url, "/")
-        _ -> @default_url
-      end
+  def reports_url, do: base_url() <> "/ingest/v1/app-reports"
 
-    base <> "/ingest/v1/app-reports"
+  @doc "The endpoint that tells an app whether Error reporting is on in Upstate."
+  def settings_url, do: reports_url() <> "/settings"
+
+  defp base_url do
+    case Application.get_env(:upstate_phoenix, :url) || System.get_env("UPSTATE_URL") do
+      url when is_binary(url) and url != "" -> String.trim_trailing(url, "/")
+      _ -> @default_url
+    end
   end
 
   @doc "Merges plug options over app config and defaults."

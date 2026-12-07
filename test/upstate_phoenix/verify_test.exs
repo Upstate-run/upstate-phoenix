@@ -28,11 +28,27 @@ defmodule UpstatePhoenix.VerifyTest do
 
     defp errors_check(report), do: Enum.find(report.checks, &(&1.name == "error reporting"))
 
-    test "is a note and sends nothing while off" do
+    test "says auto, that it asks Upstate, and sends nothing when the switch is unset" do
       System.put_env("UPSTATE_HEALTH_TOKEN", @token)
       check = errors_check(Verify.run(repos: [], oban: false))
+      assert check.status == "ok"
+      assert check.detail =~ "Auto: this app asks"
+      assert check.detail =~ "/ingest/v1/app-reports/settings"
+      assert check.detail =~ "This check sends nothing"
+    end
+
+    test "auto without a token is a note" do
+      check = errors_check(Verify.run(repos: [], oban: false, environment: "prod"))
       assert check.status == "note"
-      assert check.detail =~ "Nothing is sent"
+      assert check.detail =~ "Auto"
+    end
+
+    test "is a note while switched off, and never asks" do
+      System.put_env("UPSTATE_HEALTH_TOKEN", @token)
+      Application.put_env(:upstate_phoenix, :errors, false)
+      check = errors_check(Verify.run(repos: [], oban: false))
+      assert check.status == "note"
+      assert check.detail =~ "never asks Upstate"
     end
 
     test "is ok when on with a token, and never prints the token" do
@@ -41,6 +57,7 @@ defmodule UpstatePhoenix.VerifyTest do
       report = Verify.run(repos: [], oban: false)
       check = errors_check(report)
       assert check.status == "ok"
+      assert check.detail =~ "On (errors: true or UPSTATE_ERRORS=1)"
       assert check.detail =~ "/ingest/v1/app-reports"
       refute Verify.render(report) =~ @token
     end

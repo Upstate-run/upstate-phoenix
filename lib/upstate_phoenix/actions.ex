@@ -31,7 +31,8 @@ defmodule UpstatePhoenix.Actions do
   here (the request is not recorded as a slow action or as an error). Reconstructing it
   would need endpoint-level exception handling that Phoenix does not expose as telemetry.
 
-  An action counts as an error when it raises or the response status is 500 or higher.
+  An action counts as an error when the response status is 500 or higher, or it raises an
+  exception that Phoenix answers with 500 or higher (a 404 such as `Ecto.NoResultsError` is not an error).
 
   ## Database time
 
@@ -233,7 +234,7 @@ defmodule UpstatePhoenix.Actions do
         metadata,
         _config
       ),
-      do: finish(d, metadata, true)
+      do: finish(d, metadata, exception_error?(metadata))
 
   def handle_dispatch(_event, _measurements, _metadata, _config), do: :ok
 
@@ -270,6 +271,27 @@ defmodule UpstatePhoenix.Actions do
 
   defp status_error?(%{conn: %{status: status}}) when is_integer(status), do: status >= 500
   defp status_error?(_), do: false
+
+  # An exception counts only when the response it becomes is 5xx: an `Ecto.NoResultsError` or a
+  # `Phoenix.Router.NoRouteError` is a 404 and not an error. Exits and throws always count.
+  defp exception_error?(%{kind: kind, reason: reason}), do: exception_error?(kind, reason)
+  defp exception_error?(_metadata), do: true
+
+  # Phoenix hands the router telemetry a `Plug.Conn.WrapperError` for an exception raised in a
+  # controller; the status belongs to the exception inside it.
+  defp exception_error?(_kind, %Plug.Conn.WrapperError{kind: kind, reason: reason}),
+    do: exception_error?(kind, reason)
+
+  defp exception_error?(:error, reason) do
+    case Exception.normalize(:error, reason) do
+      %{__exception__: true} = exception -> Plug.Exception.status(exception) >= 500
+      _ -> true
+    end
+  rescue
+    _ -> true
+  end
+
+  defp exception_error?(_kind, _reason), do: true
 
   @doc false
   def handle_query(_event, measurements, metadata, _config) do

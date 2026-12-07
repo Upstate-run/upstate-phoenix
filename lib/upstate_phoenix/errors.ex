@@ -1,8 +1,10 @@
 defmodule UpstatePhoenix.Errors do
   @moduledoc """
   Captures unhandled exceptions from Phoenix requests and Oban jobs and hands them, scrubbed,
-  to `UpstatePhoenix.Reporter`. Off unless `config :upstate_phoenix, errors: true` (or
-  `UPSTATE_ERRORS=1`) is set; see `UpstatePhoenix.Config.errors_enabled?/0`.
+  to `UpstatePhoenix.Reporter`. Captures only while error reporting is on: forced with
+  `config :upstate_phoenix, errors: true` (or `UPSTATE_ERRORS=1`), or, when unset, while Upstate's
+  Error reporting setting for the environment is on (`UpstatePhoenix.Settings`); see
+  `UpstatePhoenix.Config.errors_enabled?/0`.
 
   ## Sources
 
