@@ -1,3 +1,16 @@
+# 0.10.0
+
+- Add performance detail for Signals: where a request's or job's time went, slow-request samples and N+1 hints. It is off until Upstate asks for it. Choose its sampling level for the environment under Settings, Monitoring; within about five minutes the app starts sending it with the error-report batches. It needs Error reporting on for the environment, because the batch is rejected while it is off. Upgrading alone changes nothing, and an app that does not ask Upstate (`errors: true`, `errors: false`, no token) sends nothing.
+- Time breakdown: for every Phoenix action and Oban worker, per minute, the time spent in the database (Ecto query, decode and pool queue time), in views (`[:phoenix, :controller, :render]`, minus the database and HTTP time inside it), in outbound HTTP (`[:finch, :request, :stop]`, which Req uses too) and everywhere else. Work in other processes (a `Task`, for example) is not attributed.
+- Slow-request samples: for each action or worker the slowest request of each minute, as a span tree of at most 8 spans (the longest ones) and at most 16 KB, picked by the environment's sampling level: the slowest few endpoints an hour, every endpoint above its p95 (the default), or every endpoint. SQL text is sent with every literal and bind removed and scrubbed; HTTP spans carry only the method and host. Bind values never leave the app.
+- N+1 hints: a request or job that runs the same statement 5 or more times with different binds is sent as a fingerprint, the statement with every literal and bind replaced by `?` (scrubbed, at most 512 bytes), a repeat count, the number of distinct binds and the total milliseconds, three per request at most. The binds are never sent.
+- `config :upstate_phoenix, performance: false` (or `UPSTATE_PERFORMANCE=0`) keeps performance detail off whatever Upstate says. Nothing is measured beyond what `actions` already holds.
+- Bounds: 200 names per minute, 150 held samples, 100 held hints, 20 minutes in memory, 48 KiB per batch for the performance section (at most 200 endpoint rows, 100 job rows, 20 samples and 30 hints). What does not fit is dropped; a batch is never rejected for it.
+
+# 0.9.2
+
+- Reports the full container hostname. Before, a hostname such as `5.78.97.255-a1b2c3d4e5f6` was cut at the first dot and sent as `5`. Matching error reports to a Kamal container also needs observer 0.1.21, which reports each container's hostname; until then errors keep the app version the reporter sends.
+
 # 0.9.1
 
 - Error reports need one switch, in Upstate. Upgrade, set `UPSTATE_HEALTH_TOKEN`, and turn on **Error reporting** for the environment in Upstate. Within about five minutes the app starts sending; no app setting is needed. Your app captures, queues and sends nothing while Error reporting is off in Upstate.

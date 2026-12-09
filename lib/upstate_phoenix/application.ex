@@ -6,6 +6,7 @@ defmodule UpstatePhoenix.Application do
   def start(_type, _args) do
     Supervisor.start_link(
       [
+        UpstatePhoenix.Performance,
         UpstatePhoenix.Actions,
         UpstatePhoenix.JobRuns,
         {Task.Supervisor, name: UpstatePhoenix.TaskSupervisor},

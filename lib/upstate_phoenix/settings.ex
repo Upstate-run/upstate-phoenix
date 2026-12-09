@@ -5,7 +5,9 @@ defmodule UpstatePhoenix.Settings do
   `UpstatePhoenix.Config.errors_mode/0`); a forced-on or forced-off app never asks.
 
   `GET /ingest/v1/app-reports/settings` with the health token answers
-  `{"errors": "off" | "counts" | "details", "check_after": 300}`.
+  `{"errors": "off" | "counts" | "details", "check_after": 300}`, plus, for Signals
+  environments, `"performance": "off" | "slowest" | "above_p95" | "all"`. `performance/0` is that answer; a missing or unreadable `performance` key is
+  breakdown off and sampling off.
 
     * The answer starts as `off`. The first check runs shortly after boot in a supervised task,
       so boot and requests never wait for it; then it repeats every `check_after` seconds
@@ -33,6 +35,7 @@ defmodule UpstatePhoenix.Settings do
   @rejected_wait 900
   @first_check_ms 2_000
   @request_timeout 10_000
+  @performance_off %{breakdown: false, sampling: :off}
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -46,12 +49,42 @@ defmodule UpstatePhoenix.Settings do
     ArgumentError -> :off
   end
 
+  @doc """
+  The last performance answer: `%{breakdown: boolean, sampling: :off | :slowest | :above_p95 | :all}`.
+  Everything off when nothing was asked, the answer is `off`, or performance is switched off
+  in the app (`config :upstate_phoenix, performance: false` or `UPSTATE_PERFORMANCE=0`).
+  """
+  def performance do
+    case :ets.lookup(@table, :performance) do
+      [{:performance, %{} = answer}] -> answer
+      _ -> @performance_off
+    end
+  rescue
+    ArgumentError -> @performance_off
+  end
+
+  @doc false
+  # The `performance` part of an answer body (tests). Performance detail is collected only
+  # while error reporting is on, because the batch is rejected otherwise.
+  def performance_from(body) do
+    with {:ok, %{"errors" => errors, "performance" => level}} when errors in ["counts", "details"] <-
+           UpstatePhoenix.JSON.decode(body),
+         true <- Config.performance_allowed?(),
+         sampling when sampling in ["slowest", "above_p95", "all"] <- level do
+      %{breakdown: true, sampling: String.to_existing_atom(sampling)}
+    else
+      _ -> @performance_off
+    end
+  rescue
+    _ -> @performance_off
+  end
+
   @doc "Whether the last answer allows capturing and sending."
   def active?, do: mode() in [:counts, :details]
 
   @doc "Turns the answer `off` until the next check (a push answered `reporting_disabled`)."
   def turn_off do
-    :ets.insert(@table, {:mode, :off})
+    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}])
     :ok
   rescue
     ArgumentError -> :ok
@@ -97,7 +130,7 @@ defmodule UpstatePhoenix.Settings do
   @impl true
   def init(_opts) do
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    :ets.insert(@table, {:mode, :off})
+    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}])
 
     {:ok,
      %{in_flight: nil, timer: nil, failures: 0, check_after: @default_check_after, waiter: nil},
@@ -230,6 +263,15 @@ defmodule UpstatePhoenix.Settings do
         {:ok, status, body} -> classify(status, body)
         _ -> :failed
       end
+
+    performance =
+      case {outcome, result} do
+        {{:mode, _, _}, {:ok, _status, body}} -> performance_from(body)
+        {:rejected, _} -> @performance_off
+        _ -> performance()
+      end
+
+    :ets.insert(@table, {:performance, performance})
 
     state =
       case outcome do

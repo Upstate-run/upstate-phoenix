@@ -58,6 +58,20 @@ defmodule UpstatePhoenix.Config do
     end
   end
 
+  @doc """
+  Whether performance detail may be collected: not switched off with
+  `config :upstate_phoenix, performance: false` or `UPSTATE_PERFORMANCE=0`/`false`, and a health
+  token is present. Upstate's per-environment answer still decides whether it is on.
+  """
+  def performance_allowed? do
+    not is_nil(token()) and
+      Application.get_env(:upstate_phoenix, :performance) != false and
+      String.downcase(String.trim(System.get_env("UPSTATE_PERFORMANCE") || "")) not in [
+        "0",
+        "false"
+      ]
+  end
+
   @doc "Whether reporting could ever turn on: not switched off and a token is present."
   def errors_possible?, do: errors_mode() != :off and not is_nil(token())
 

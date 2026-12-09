@@ -406,6 +406,82 @@ defmodule UpstatePhoenix.ReporterTest do
     JobRuns.reset()
   end
 
+  describe "performance section" do
+    setup do
+      Application.put_env(:upstate_phoenix, :settings_transport, fn _, _ -> {:ok, 404, ""} end)
+
+      :ets.insert(
+        :upstate_phoenix_settings,
+        {:performance, %{breakdown: true, sampling: :above_p95}}
+      )
+
+      UpstatePhoenix.Performance.reset()
+
+      minute = div(System.os_time(:second), 60) - 2
+      frame = %{db_us: 4_000, perf: UpstatePhoenix.Performance.new_frame()}
+
+      UpstatePhoenix.Performance.finish(
+        frame,
+        :endpoint,
+        "A.Ctl#index",
+        12.0,
+        200,
+        false,
+        minute * 60
+      )
+
+      on_exit(fn ->
+        :ets.insert(
+          :upstate_phoenix_settings,
+          {:performance, %{breakdown: false, sampling: :off}}
+        )
+
+        UpstatePhoenix.Performance.reset()
+        Application.delete_env(:upstate_phoenix, :settings_transport)
+      end)
+
+      {:ok, minute: minute}
+    end
+
+    test "rides the batch once, with a batch id, with no errors queued", %{minute: minute} do
+      :ok = Reporter.flush()
+      assert_receive {:request, _, _, json}
+      {:ok, body} = UpstatePhoenix.JSON.decode(json)
+      assert body["errors"] == []
+      assert is_binary(body["batch_id"])
+
+      assert %{"schema" => 1, "endpoints" => [row]} =
+               body["performance"]
+
+      assert %{"name" => "A.Ctl#index", "count" => 1, "db_ms" => 4, "errors" => 0} = row
+
+      assert Reporter.state().failures == 0
+      :ok = Reporter.flush()
+      refute_receive {:request, _, _, _}, 100
+      _ = minute
+    end
+
+    test "a failed send resends the same body and batch id, and the cursor moves on delivery",
+         ctx do
+      respond(ctx, [{:ok, 503, nil, nil}])
+      :ok = Reporter.flush()
+      assert_receive {:request, _, _, first}
+
+      :ok = Reporter.flush()
+      assert_receive {:request, _, _, second}
+      assert first == second
+
+      :ok = Reporter.flush()
+      refute_receive {:request, _, _, _}, 100
+    end
+
+    test "nothing is sent when performance is off in Upstate" do
+      :ets.insert(:upstate_phoenix_settings, {:performance, %{breakdown: false, sampling: :off}})
+      :ok = Reporter.flush()
+      refute_receive {:request, _, _, _}, 100
+    end
+  end
+
   test "web nodes do not push job runs" do
     JobRuns.reset()
     JobRuns.record("MyApp.Workers.Mail", 12, false, System.os_time(:second) - 120)
@@ -447,5 +523,31 @@ defmodule UpstatePhoenix.ReporterTest do
     assert String.downcase(raw) =~ "content-encoding: gzip"
     assert String.downcase(raw) =~ "authorization: bearer #{@token}"
     assert %{size: 0, failures: 0} = Reporter.state()
+  end
+
+  describe "hostname/2" do
+    test "sends the full container hostname from HOSTNAME verbatim" do
+      env = fn "HOSTNAME" -> "5.78.97.255-a1b2c3d4e5f6" end
+      assert Reporter.hostname(env, fn _ -> {:error, :enoent} end) == "5.78.97.255-a1b2c3d4e5f6"
+    end
+
+    test "falls back to /etc/hostname, trimmed, when HOSTNAME is missing or empty" do
+      read = fn "/etc/hostname" -> {:ok, "5.78.97.255-a1b2c3d4e5f6\n"} end
+      assert Reporter.hostname(fn _ -> nil end, read) == "5.78.97.255-a1b2c3d4e5f6"
+      assert Reporter.hostname(fn _ -> "" end, read) == "5.78.97.255-a1b2c3d4e5f6"
+    end
+
+    test "falls back to the short system hostname when neither is available" do
+      name = Reporter.hostname(fn _ -> nil end, fn _ -> {:error, :enoent} end)
+      assert name =~ ~r/\A[A-Za-z0-9_.\-]{1,64}\z/
+    end
+
+    test "sanitises and caps at 64 characters" do
+      assert Reporter.hostname(fn _ -> "a b" end, fn _ -> {:error, :enoent} end) == "a_b"
+      long = String.duplicate("a", 100)
+
+      assert Reporter.hostname(fn _ -> long end, fn _ -> {:error, :enoent} end) |> String.length() ==
+               64
+    end
   end
 end

@@ -183,6 +183,23 @@ defmodule UpstatePhoenix.Actions do
 
   defp clean_name(_), do: nil
 
+  @doc false
+  # Request counts per duration bucket, per action name, over the minutes still held.
+  def bucket_totals do
+    if :ets.whereis(@table) == :undefined do
+      %{}
+    else
+      for row <- :ets.tab2list(@table),
+          match?({minute, name} when is_integer(minute) and is_binary(name), elem(row, 0)),
+          reduce: %{} do
+        acc ->
+          {_minute, name} = elem(row, 0)
+          counts = for i <- 5..(4 + @bucket_count), do: elem(row, i)
+          Map.update(acc, name, counts, &Enum.zip_with(&1, counts, fn a, b -> a + b end))
+      end
+    end
+  end
+
   @doc "Removes minutes older than the retention window."
   def prune(now \\ System.os_time(:second)) do
     oldest = div(now, 60) - @retain_minutes
@@ -216,8 +233,18 @@ defmodule UpstatePhoenix.Actions do
     key = request_key(metadata)
 
     case Process.get(@pdict_key) do
-      %{key: ^key, depth: depth} = frame -> Process.put(@pdict_key, %{frame | depth: depth + 1})
-      _ -> Process.put(@pdict_key, %{key: key, depth: 1, db_us: 0, name: nil, error?: false})
+      %{key: ^key, depth: depth} = frame ->
+        Process.put(@pdict_key, %{frame | depth: depth + 1})
+
+      _ ->
+        Process.put(@pdict_key, %{
+          key: key,
+          depth: 1,
+          db_us: 0,
+          name: nil,
+          error?: false,
+          perf: UpstatePhoenix.Performance.new_frame()
+        })
     end
 
     :ok
@@ -260,14 +287,27 @@ defmodule UpstatePhoenix.Actions do
         frame = frame || %{db_us: 0, name: nil, error?: false}
         ms = System.convert_time_unit(duration, :native, :microsecond) / 1000
 
-        if name = frame.name || action_name(metadata),
-          do: record(name, ms, frame.db_us / 1000, error? or frame.error?)
+        if name = frame.name || action_name(metadata) do
+          record(name, ms, frame.db_us / 1000, error? or frame.error?)
+
+          UpstatePhoenix.Performance.finish(
+            frame,
+            :endpoint,
+            clean_name(name),
+            ms,
+            response_status(metadata),
+            error? or frame.error?
+          )
+        end
     end
 
     :ok
   rescue
     _ -> :ok
   end
+
+  defp response_status(%{conn: %{status: status}}) when is_integer(status), do: status
+  defp response_status(_), do: nil
 
   defp status_error?(%{conn: %{status: status}}) when is_integer(status), do: status >= 500
   defp status_error?(_), do: false
@@ -313,10 +353,17 @@ defmodule UpstatePhoenix.Actions do
             end
           end)
 
-        Process.put(@pdict_key, %{
-          frame
-          | db_us: us + System.convert_time_unit(native, :native, :microsecond)
-        })
+        db_us = System.convert_time_unit(native, :native, :microsecond)
+
+        Process.put(
+          @pdict_key,
+          UpstatePhoenix.Performance.on_query(
+            %{frame | db_us: us + db_us},
+            db_us,
+            measurements,
+            metadata
+          )
+        )
 
       _ ->
         :ok

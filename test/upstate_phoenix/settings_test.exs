@@ -92,6 +92,56 @@ defmodule UpstatePhoenix.SettingsTest do
       refute Config.errors_enabled?()
     end
 
+    test "reads the performance answer and defaults it to off", ctx do
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+
+      answer(ctx, [
+        {:ok, 200, ~s({"errors":"counts","performance":"above_p95"})},
+        {:ok, 200, ~s({"errors":"counts","performance":"bogus"})},
+        {:ok, 200, ~s({"errors":"details","performance":"all"})},
+        {:ok, 200, ~s({"errors":"off","performance":"all"})},
+        {:ok, 200, ~s({"errors":"counts"})}
+      ])
+
+      :ok = Settings.check_now()
+      assert Settings.performance() == %{breakdown: true, sampling: :above_p95}
+
+      :ok = Settings.check_now()
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+
+      :ok = Settings.check_now()
+      assert Settings.performance() == %{breakdown: true, sampling: :all}
+
+      # Pushes are rejected while Error reporting is off, so nothing is collected.
+      :ok = Settings.check_now()
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+
+      :ok = Settings.check_now()
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+    end
+
+    test "an app that switches performance off ignores the answer", ctx do
+      Application.put_env(:upstate_phoenix, :performance, false)
+      on_exit(fn -> Application.delete_env(:upstate_phoenix, :performance) end)
+
+      answer(ctx, [
+        {:ok, 200, ~s({"errors":"counts","performance":"all"})}
+      ])
+
+      :ok = Settings.check_now()
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+    end
+
+    test "turn_off clears the performance answer", ctx do
+      answer(ctx, [
+        {:ok, 200, ~s({"errors":"counts","performance":"all"})}
+      ])
+
+      :ok = Settings.check_now()
+      Settings.turn_off()
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+    end
+
     test "asks with the health token as the bearer and follows the answer", ctx do
       answer(ctx, [ok("counts"), ok("details"), ok("off")])
 

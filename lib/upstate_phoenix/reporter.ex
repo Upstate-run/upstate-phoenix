@@ -158,6 +158,7 @@ defmodule UpstatePhoenix.Reporter do
       not_before: nil,
       stopped: false,
       last_job_minute: nil,
+      last_perf_minute: nil,
       pending: nil,
       timer: nil
     }
@@ -413,12 +414,21 @@ defmodule UpstatePhoenix.Reporter do
     {items, queue, size} = take(state.queue, state.size, @max_batch)
     {items, keys} = apply_counts(items, state.keys)
     {job_runs, last_minute} = job_runs(state.last_job_minute)
+    {performance, perf_minute} = UpstatePhoenix.Performance.section(state.last_perf_minute)
     dropped = state.dropped + drained_drops()
 
-    if items == [] and job_runs == [] and dropped == 0 do
+    if items == [] and job_runs == [] and dropped == 0 and is_nil(performance) do
       state
     else
-      batch = %{errors: items, job_runs: job_runs, dropped: dropped, last_minute: last_minute}
+      batch = %{
+        errors: items,
+        job_runs: job_runs,
+        dropped: dropped,
+        last_minute: last_minute,
+        performance: performance,
+        perf_minute: perf_minute
+      }
+
       launch(%{state | queue: queue, size: size, keys: keys, dropped: 0}, batch)
     end
   end
@@ -494,7 +504,15 @@ defmodule UpstatePhoenix.Reporter do
   # The second half carries only errors: job runs, the drop count and the job-run cursor
   # stay on the first half, so they are delivered (and the cursor moves) exactly once.
   defp halve_rest(batch, errors),
-    do: %{batch | errors: errors, job_runs: [], dropped: 0, last_minute: nil}
+    do: %{
+      batch
+      | errors: errors,
+        job_runs: [],
+        dropped: 0,
+        last_minute: nil,
+        performance: nil,
+        perf_minute: nil
+    }
 
   defp split_to_fit(batch) do
     {_body, wire} = encode(batch)
@@ -520,8 +538,12 @@ defmodule UpstatePhoenix.Reporter do
       "dropped" => %{"errors" => batch.dropped}
     }
     |> put_batch_id(Map.get(batch, :id))
+    |> put_performance(Map.get(batch, :performance))
     |> put_role(role_for_payload())
   end
+
+  defp put_performance(map, nil), do: map
+  defp put_performance(map, section), do: Map.put(map, "performance", section)
 
   defp put_batch_id(map, nil), do: map
   defp put_batch_id(map, id), do: Map.put(map, "batch_id", id)
@@ -540,12 +562,39 @@ defmodule UpstatePhoenix.Reporter do
     {body, :zlib.gzip(body)}
   end
 
-  defp hostname do
+  defp hostname, do: hostname(&System.get_env/1, &File.read/1)
+
+  # Prefer the full container hostname. `:inet.gethostname/0` stops at the first dot, so a
+  # Kamal container named `5.78.97.255-a1b2c3d4e5f6` would report just `5`. Docker always
+  # sets HOSTNAME; /etc/hostname is the fallback.
+  @doc false
+  def hostname(get_env, read_file) do
     name =
-      case :inet.gethostname() do
-        {:ok, name} -> List.to_string(name)
-        _ -> System.get_env("HOSTNAME") || "unknown"
-      end
+      [
+        fn -> get_env.("HOSTNAME") end,
+        fn ->
+          case read_file.("/etc/hostname") do
+            {:ok, contents} -> contents
+            _ -> nil
+          end
+        end,
+        fn ->
+          case :inet.gethostname() do
+            {:ok, name} -> List.to_string(name)
+            _ -> nil
+          end
+        end
+      ]
+      |> Enum.find_value("", fn source ->
+        case source.() do
+          value when is_binary(value) ->
+            value = String.trim(value)
+            if value != "", do: value
+
+          _ ->
+            nil
+        end
+      end)
 
     name = name |> String.replace(~r/[^A-Za-z0-9_.\-]/, "_") |> String.slice(0, 64)
     if name == "", do: "unknown", else: name
@@ -691,14 +740,24 @@ defmodule UpstatePhoenix.Reporter do
 
     case action do
       :done ->
-        %{state | failures: 0, last_job_minute: advance(state, flight)}
+        %{
+          state
+          | failures: 0,
+            last_job_minute: advance(state, flight),
+            last_perf_minute: advance_perf(state, flight)
+        }
 
       :drop ->
         Logger.warning(
           "upstate_phoenix: Upstate rejected an error report (#{status}); batch dropped"
         )
 
-        %{state | failures: 0, last_job_minute: advance(state, flight)}
+        %{
+          state
+          | failures: 0,
+            last_job_minute: advance(state, flight),
+            last_perf_minute: advance_perf(state, flight)
+        }
 
       :stop ->
         Logger.warning(
@@ -710,7 +769,14 @@ defmodule UpstatePhoenix.Reporter do
       {:pause, seconds} ->
         # `reporting_disabled`: in auto the app stops capturing until Upstate says it is on.
         if status == 403 and Config.errors_mode() == :auto, do: UpstatePhoenix.Settings.turn_off()
-        %{state | not_before: now + seconds, failures: 0, last_job_minute: advance(state, flight)}
+
+        %{
+          state
+          | not_before: now + seconds,
+            failures: 0,
+            last_job_minute: advance(state, flight),
+            last_perf_minute: advance_perf(state, flight)
+        }
 
       # Too big: the halves are sent next and the cursor moves only when the half
       # carrying the job runs is accepted. A batch that cannot be halved is dropped.
@@ -718,7 +784,12 @@ defmodule UpstatePhoenix.Reporter do
         if length(flight.batch.errors) > 1 do
           %{state | failures: 0}
         else
-          %{state | failures: 0, last_job_minute: advance(state, flight)}
+          %{
+            state
+            | failures: 0,
+              last_job_minute: advance(state, flight),
+              last_perf_minute: advance_perf(state, flight)
+          }
         end
 
       {:retry, base} ->
@@ -731,6 +802,14 @@ defmodule UpstatePhoenix.Reporter do
   # was actually delivered or deliberately dropped.
   defp advance(state, %{batch: %{last_minute: nil}}), do: state.last_job_minute
   defp advance(_state, %{batch: %{last_minute: minute}}), do: minute
+
+  # The performance cursor moves under the same rule.
+  defp advance_perf(state, %{batch: batch}) do
+    case Map.get(batch, :perf_minute) do
+      nil -> state.last_perf_minute
+      minute -> minute
+    end
+  end
 
   # A retry keeps the failed batch (and the split parts behind it) untouched, so the next
   # attempt resends the same body under the same batch id. The job-run cursor did not move.

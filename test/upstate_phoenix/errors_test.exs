@@ -11,7 +11,9 @@ defmodule UpstatePhoenix.ErrorsTest do
 
   test "builds a scrubbed item with frames and context" do
     {exception, stack} =
-      raised(fn -> raise ArgumentError, "bad password=hunter2 for " <> "bob" <> "@" <> "example.com" end)
+      raised(fn ->
+        raise ArgumentError, "bad password=hunter2 for " <> "bob" <> "@" <> "example.com"
+      end)
 
     item =
       Errors.build(:request, :error, exception, stack, [:upstate_phoenix], %{

@@ -173,6 +173,23 @@ defmodule UpstatePhoenix.JobRuns do
     end
   end
 
+  @doc false
+  # Run counts per duration bucket, per worker, over the minutes still held.
+  def bucket_totals do
+    if :ets.whereis(@table) == :undefined do
+      %{}
+    else
+      for row <- :ets.tab2list(@table),
+          match?({minute, name} when is_integer(minute) and is_binary(name), elem(row, 0)),
+          reduce: %{} do
+        acc ->
+          {_minute, name} = elem(row, 0)
+          counts = for i <- 4..(3 + @bucket_count), do: elem(row, i)
+          Map.update(acc, name, counts, &Enum.zip_with(&1, counts, fn a, b -> a + b end))
+      end
+    end
+  end
+
   @doc "Removes minutes older than the retention window."
   def prune(now \\ System.os_time(:second)) do
     oldest = div(now, 60) - @retain_minutes
@@ -204,14 +221,33 @@ defmodule UpstatePhoenix.JobRuns do
   def handle_job([:oban, :job, :exception], %{duration: d}, %{job: job} = metadata, _config),
     do: finish(job, d, Map.get(metadata, :state), true)
 
+  def handle_job([:oban, :job, :start], _measurements, _metadata, _config),
+    do: UpstatePhoenix.Performance.start_job_frame()
+
   def handle_job(_event, _measurements, _metadata, _config), do: :ok
 
   # Cancelled and snoozed runs are not completed work, so they are not counted at all.
-  defp finish(_job, _duration, state, _raised?) when state in [:cancelled, :snoozed], do: :ok
+  defp finish(_job, _duration, state, _raised?) when state in [:cancelled, :snoozed] do
+    UpstatePhoenix.Performance.take_job_frame()
+    :ok
+  end
 
   defp finish(job, duration, state, raised?) do
     ms = System.convert_time_unit(duration, :native, :microsecond) / 1000
-    record(worker(job), ms, raised? or state in [:failure, :discard])
+    name = worker(job)
+    record(name, ms, raised? or state in [:failure, :discard])
+
+    if frame = UpstatePhoenix.Performance.take_job_frame(),
+      do:
+        UpstatePhoenix.Performance.finish(
+          frame,
+          :job,
+          sanitize_name(name),
+          ms,
+          nil,
+          raised? or state in [:failure, :discard]
+        )
+
     :ok
   rescue
     _ -> :ok
@@ -259,7 +295,7 @@ defmodule UpstatePhoenix.JobRuns do
 
     :telemetry.attach_many(
       @handler_id,
-      [[:oban, :job, :stop], [:oban, :job, :exception]],
+      [[:oban, :job, :start], [:oban, :job, :stop], [:oban, :job, :exception]],
       &__MODULE__.handle_job/4,
       nil
     )
