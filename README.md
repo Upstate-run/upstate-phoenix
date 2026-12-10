@@ -115,6 +115,10 @@ Signals environments can turn on a time breakdown (database, view, HTTP, other) 
 
 Samples and hints are computed in your app. The slowest request of each minute is kept as at most 8 spans, SQL is sent with literals and placeholders replaced by `?` and scrubbed, and N+1 hints carry a fingerprint, the normalised statement and counts only. To keep it off whatever Upstate says, set `config :upstate_phoenix, performance: false` (or `UPSTATE_PERFORMANCE=0`). The cost is a few extra telemetry handlers per request while it is on; `bench/overhead.exs` measures it against your Postgres.
 
+## Follow a request
+
+Signals projects can follow one request across apps, jobs, queries and calls to your own services by its request ID. It starts when Upstate turns it on; add `Plug.RequestId` to the endpoint, and see `UpstatePhoenix.Trace` for forcing a trace from code, Oban workers and calls to your other services.
+
 ## Kamal secrets
 
 1. In Upstate, open the environment page and generate a health token. It is shown once.

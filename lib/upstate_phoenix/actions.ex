@@ -237,6 +237,8 @@ defmodule UpstatePhoenix.Actions do
         Process.put(@pdict_key, %{frame | depth: depth + 1})
 
       _ ->
+        UpstatePhoenix.Trace.begin_request(metadata)
+
         Process.put(@pdict_key, %{
           key: key,
           depth: 1,
@@ -290,14 +292,24 @@ defmodule UpstatePhoenix.Actions do
         if name = frame.name || action_name(metadata) do
           record(name, ms, frame.db_us / 1000, error? or frame.error?)
 
-          UpstatePhoenix.Performance.finish(
-            frame,
-            :endpoint,
-            clean_name(name),
-            ms,
-            response_status(metadata),
-            error? or frame.error?
+          sampled? =
+            UpstatePhoenix.Performance.finish(
+              frame,
+              :endpoint,
+              clean_name(name),
+              ms,
+              response_status(metadata),
+              error? or frame.error?
+            ) == :sampled
+
+          UpstatePhoenix.Trace.finish_request(
+            Map.put(metadata, :name, name),
+            duration,
+            error? or frame.error?,
+            sampled?
           )
+        else
+          UpstatePhoenix.Trace.drop_request()
         end
     end
 
@@ -335,6 +347,8 @@ defmodule UpstatePhoenix.Actions do
 
   @doc false
   def handle_query(_event, measurements, metadata, _config) do
+    UpstatePhoenix.Trace.on_query(measurements, metadata)
+
     case measurements do
       %{queue_time: t} when is_integer(t) ->
         UpstatePhoenix.Runtime.record_queue_time(Map.get(metadata, :repo), t)

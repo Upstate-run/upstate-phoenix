@@ -137,6 +137,7 @@ defmodule UpstatePhoenix.Errors do
     context =
       %{"worker" => worker}
       |> put_if("queue_wait_ms", queue_wait_ms(measurements))
+      |> put_if("request_id", UpstatePhoenix.Trace.job_request_id(job))
 
     Reporter.report(build(:job, kind, reason, stacktrace, apps, context))
   end
@@ -382,16 +383,13 @@ defmodule UpstatePhoenix.Errors do
   end
 
   defp request_id(%Plug.Conn{} = conn) do
-    case Plug.Conn.get_resp_header(conn, "x-request-id") do
-      [id | _] -> clean_id(id)
-      _ -> clean_id(Keyword.get(Logger.metadata(), :request_id))
-    end
+    UpstatePhoenix.Trace.request_id_of(conn)
   end
 
   defp request_id(_), do: clean_id(Keyword.get(Logger.metadata(), :request_id))
 
   defp clean_id(id) when is_binary(id) do
-    if Regex.match?(~r/\A[A-Za-z0-9_\-.:]{1,100}\z/, id), do: id
+    if Regex.match?(~r/\A[A-Za-z0-9_\-.:]{1,128}\z/, id), do: id
   end
 
   defp clean_id(_), do: nil

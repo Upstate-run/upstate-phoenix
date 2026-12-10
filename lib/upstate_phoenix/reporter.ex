@@ -34,6 +34,9 @@ defmodule UpstatePhoenix.Reporter do
     * 429: wait `Retry-After`, doubling on consecutive failures up to 10 minutes.
     * 503 and transport errors: retry the same batch after `Retry-After` (10 s) with backoff.
 
+  Steps of traced requests (`UpstatePhoenix.Trace`) ride in the same batches as an optional
+  `trace` section, at most 500 steps and 128 KiB, only while Upstate has tracing on.
+
   Every batch carries a `batch_id` (a UUID). A retry resends the same body with the same id,
   so a request whose 202 was lost is not counted twice; a half made by a 413 gets its own new
   id, and a half that is retried keeps it.
@@ -272,6 +275,7 @@ defmodule UpstatePhoenix.Reporter do
 
   defp discard_all(%{in_flight: nil} = state) do
     _ = drained_drops()
+    UpstatePhoenix.Trace.Steps.clear()
 
     %{
       state
@@ -385,7 +389,12 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   defp resend(%{pending: %{batch: batch, rest: rest}} = state) do
+    batch = without_stale_trace(batch)
+
     case without_stale_performance(batch) do
+      %{errors: [], job_runs: [], dropped: 0, performance: nil, trace: []} ->
+        %{state | pending: nil}
+
       # Nothing but expired performance detail was waiting: there is nothing left to send.
       {:empty, minute} ->
         %{state | pending: nil, last_perf_minute: minute || state.last_perf_minute}
@@ -415,11 +424,22 @@ defmodule UpstatePhoenix.Reporter do
       minute = Map.get(batch, :perf_minute)
       batch = %{batch | performance: nil} |> Map.put(:perf_epoch, nil)
 
-      if batch.errors == [] and batch.job_runs == [] and batch.dropped == 0,
-        do: {:empty, minute},
-        else: batch
+      if batch.errors == [] and batch.job_runs == [] and batch.dropped == 0 and
+           Map.get(batch, :trace, []) == [],
+         do: {:empty, minute},
+         else: batch
     end
   end
+
+  # Tracing went off while the batch waited for a retry: its steps are not sent.
+  defp without_stale_trace(%{trace: [_ | _]} = batch) do
+    if UpstatePhoenix.Trace.allowed?() and
+         Map.get(batch, :trace_gen) == UpstatePhoenix.Trace.generation(),
+       do: batch,
+       else: %{batch | trace: []}
+  end
+
+  defp without_stale_trace(batch), do: batch
 
   defp pending_size(nil), do: 0
 
@@ -447,8 +467,12 @@ defmodule UpstatePhoenix.Reporter do
     perf_epoch = UpstatePhoenix.Performance.epoch()
     {performance, perf_minute} = UpstatePhoenix.Performance.section(state.last_perf_minute)
     dropped = state.dropped + drained_drops()
+    trace_gen = UpstatePhoenix.Trace.generation()
+    steps = if UpstatePhoenix.Trace.allowed?(), do: UpstatePhoenix.Trace.Steps.take(), else: []
+    # Tracing went off while the steps were taken: they belong to the discarded session.
+    steps = if UpstatePhoenix.Trace.generation() == trace_gen, do: steps, else: []
 
-    if items == [] and job_runs == [] and dropped == 0 and is_nil(performance) do
+    if items == [] and job_runs == [] and dropped == 0 and is_nil(performance) and steps == [] do
       state
     else
       batch = %{
@@ -458,7 +482,9 @@ defmodule UpstatePhoenix.Reporter do
         last_minute: last_minute,
         performance: performance,
         perf_minute: perf_minute,
-        perf_epoch: perf_epoch
+        perf_epoch: perf_epoch,
+        trace: steps,
+        trace_gen: trace_gen
       }
 
       launch(%{state | queue: queue, size: size, keys: keys, dropped: 0}, batch)
@@ -543,7 +569,8 @@ defmodule UpstatePhoenix.Reporter do
         dropped: 0,
         last_minute: nil,
         performance: nil,
-        perf_minute: nil
+        perf_minute: nil,
+        trace: []
     }
 
   defp split_to_fit(batch) do
@@ -571,11 +598,15 @@ defmodule UpstatePhoenix.Reporter do
     }
     |> put_batch_id(Map.get(batch, :id))
     |> put_performance(Map.get(batch, :performance))
+    |> put_trace(Map.get(batch, :trace, []))
     |> put_role(role_for_payload())
   end
 
   defp put_performance(map, nil), do: map
   defp put_performance(map, section), do: Map.put(map, "performance", section)
+
+  defp put_trace(map, []), do: map
+  defp put_trace(map, steps), do: Map.put(map, "trace", %{"schema" => 1, "steps" => steps})
 
   defp put_batch_id(map, nil), do: map
   defp put_batch_id(map, id), do: Map.put(map, "batch_id", id)

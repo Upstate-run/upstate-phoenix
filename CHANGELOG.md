@@ -1,3 +1,7 @@
+# 0.11.0
+
+- Follow a request across your apps, jobs, queries and outbound calls by its request ID, once Upstate turns it on for the project. See `UpstatePhoenix.Trace`.
+
 # 0.10.1
 
 - Tightened how query text is reduced to its shape: when a statement can't be reduced safely, its sample shows no query text. Outbound HTTP calls to an IP address show `[ip]`. Apps that force error reporting on can now use performance detail.

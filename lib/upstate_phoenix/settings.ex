@@ -9,7 +9,9 @@ defmodule UpstatePhoenix.Settings do
   `GET /ingest/v1/app-reports/settings` with the health token answers
   `{"errors": "off" | "counts" | "details", "check_after": 300}`, plus, for Signals
   environments, `"performance": "off" | "slowest" | "above_p95" | "all"`. `performance/0` is that answer; a missing or unreadable `performance` key is
-  breakdown off and sampling off.
+  breakdown off and sampling off. The same answer may carry the `trace` block for request
+  tracing (`UpstatePhoenix.Trace`); without it, or after a 401, 403 or 404, tracing is off, and
+  a failed check keeps the last block. The keys in it stay in memory.
 
     * The answer starts as `off`. The first check runs shortly after boot in a supervised task,
       so boot and requests never wait for it; then it repeats every `check_after` seconds
@@ -81,13 +83,38 @@ defmodule UpstatePhoenix.Settings do
     _ -> @performance_off
   end
 
+  @doc false
+  # The `trace` block of an answer, parsed, or `:off`. Tracing needs Error reporting on,
+  # because the batch is rejected otherwise.
+  def trace_from(body) do
+    with {:ok, %{"errors" => errors} = map} when errors in ["counts", "details"] <-
+           UpstatePhoenix.JSON.decode(body),
+         true <- Config.trace_allowed?() do
+      UpstatePhoenix.Trace.parse_settings(map)
+    else
+      _ -> :off
+    end
+  rescue
+    _ -> :off
+  end
+
   @doc "Whether the last answer allows capturing and sending."
   def active?, do: mode() in [:counts, :details]
 
   @doc "Turns the answer `off` until the next check (a push answered `reporting_disabled`)."
   def turn_off do
-    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}])
+    # Trace state (keys, generation, held steps) changes only inside this process, so a
+    # poll answer and this switch can never interleave.
+    GenServer.call(__MODULE__, :turn_off)
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp do_turn_off do
+    bump_trace_generation()
+    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}, {:trace, :off}])
     UpstatePhoenix.Performance.discard()
+    UpstatePhoenix.Trace.Steps.clear()
     :ok
   rescue
     ArgumentError -> :ok
@@ -133,7 +160,7 @@ defmodule UpstatePhoenix.Settings do
   @impl true
   def init(_opts) do
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}])
+    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}, {:trace, :off}])
 
     {:ok,
      %{in_flight: nil, timer: nil, failures: 0, check_after: @default_check_after, waiter: nil},
@@ -150,6 +177,8 @@ defmodule UpstatePhoenix.Settings do
   end
 
   @impl true
+  def handle_call(:turn_off, _from, state), do: {:reply, do_turn_off(), state}
+
   def handle_call(:state, _from, state),
     do: {:reply, Map.take(state, [:failures, :check_after]) |> Map.put(:mode, mode()), state}
 
@@ -199,7 +228,7 @@ defmodule UpstatePhoenix.Settings do
     cond do
       Config.errors_mode() == :off or is_nil(Config.token()) ->
         # Switched off or token gone since boot: nothing is asked, and nothing is allowed.
-        turn_off()
+        do_turn_off()
         reply(state)
 
       true ->
@@ -276,6 +305,17 @@ defmodule UpstatePhoenix.Settings do
         _ -> performance()
       end
 
+    trace =
+      case {outcome, result} do
+        {{:mode, _, _}, {:ok, _status, body}} -> trace_from(body)
+        {:rejected, _} -> :off
+        _ -> current_trace()
+      end
+
+    if trace == :off and current_trace() != :off, do: bump_trace_generation()
+    :ets.insert(@table, {:trace, trace})
+    if trace == :off, do: UpstatePhoenix.Trace.Steps.clear()
+
     # The off answer is published before the detail is discarded, so nothing that starts
     # during the discard can still see performance on.
     :ets.insert(@table, {:performance, performance})
@@ -303,6 +343,16 @@ defmodule UpstatePhoenix.Settings do
       end
 
     reply(state)
+  end
+
+  # Everything collected before tracing went off is stale from now on.
+  defp bump_trace_generation, do: :ets.update_counter(@table, :trace_gen, 1, {:trace_gen, 0})
+
+  defp current_trace do
+    case :ets.lookup(@table, :trace) do
+      [{:trace, trace}] -> trace
+      _ -> :off
+    end
   end
 
   defp ms(seconds), do: jitter(seconds) * 1_000

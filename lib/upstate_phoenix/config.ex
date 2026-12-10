@@ -72,6 +72,16 @@ defmodule UpstatePhoenix.Config do
       ]
   end
 
+  @doc """
+  Whether request tracing may run: not switched off with `config :upstate_phoenix, trace: false`
+  or `UPSTATE_TRACE=0`/`false`, and a health token is present. Upstate's answer still decides.
+  """
+  def trace_allowed? do
+    not is_nil(token()) and
+      Application.get_env(:upstate_phoenix, :trace) != false and
+      String.downcase(String.trim(System.get_env("UPSTATE_TRACE") || "")) not in ["0", "false"]
+  end
+
   @doc "Whether reporting could ever turn on: not switched off and a token is present."
   def errors_possible?, do: errors_mode() != :off and not is_nil(token())
 

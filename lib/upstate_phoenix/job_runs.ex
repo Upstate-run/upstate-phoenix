@@ -216,37 +216,43 @@ defmodule UpstatePhoenix.JobRuns do
 
   @doc false
   def handle_job([:oban, :job, :stop], %{duration: d}, %{job: job} = metadata, _config),
-    do: finish(job, d, Map.get(metadata, :state), false)
+    do: finish(job, d, Map.get(metadata, :state), false, metadata)
 
   def handle_job([:oban, :job, :exception], %{duration: d}, %{job: job} = metadata, _config),
-    do: finish(job, d, Map.get(metadata, :state), true)
+    do: finish(job, d, Map.get(metadata, :state), true, metadata)
 
-  def handle_job([:oban, :job, :start], _measurements, _metadata, _config),
-    do: UpstatePhoenix.Performance.start_job_frame()
+  def handle_job([:oban, :job, :start], _measurements, metadata, _config) do
+    UpstatePhoenix.Trace.begin_job(Map.get(metadata, :job))
+    UpstatePhoenix.Performance.start_job_frame()
+  end
 
   def handle_job(_event, _measurements, _metadata, _config), do: :ok
 
   # Cancelled and snoozed runs are not completed work, so they are not counted at all.
-  defp finish(_job, _duration, state, _raised?) when state in [:cancelled, :snoozed] do
+  defp finish(_job, _duration, state, _raised?, _metadata) when state in [:cancelled, :snoozed] do
+    UpstatePhoenix.Trace.drop()
     UpstatePhoenix.Performance.take_job_frame()
     :ok
   end
 
-  defp finish(job, duration, state, raised?) do
+  defp finish(job, duration, state, raised?, metadata) do
     ms = System.convert_time_unit(duration, :native, :microsecond) / 1000
     name = worker(job)
     record(name, ms, raised? or state in [:failure, :discard])
 
-    if frame = UpstatePhoenix.Performance.take_job_frame(),
-      do:
-        UpstatePhoenix.Performance.finish(
-          frame,
-          :job,
-          sanitize_name(name),
-          ms,
-          nil,
-          raised? or state in [:failure, :discard]
-        )
+    error? = raised? or state in [:failure, :discard]
+
+    sampled? =
+      case UpstatePhoenix.Performance.take_job_frame() do
+        nil ->
+          false
+
+        frame ->
+          UpstatePhoenix.Performance.finish(frame, :job, sanitize_name(name), ms, nil, error?) ==
+            :sampled
+      end
+
+    UpstatePhoenix.Trace.finish_job(job, duration, error?, sampled?, metadata)
 
     :ok
   rescue

@@ -326,6 +326,8 @@ defmodule UpstatePhoenix.Performance do
 
   @doc false
   def handle_http([:finch, :request, :stop], %{duration: d}, meta, _config) do
+    UpstatePhoenix.Trace.on_http(d, meta)
+
     with %{perf: %{} = perf} = frame <- Process.get(@frame_key) do
       dur_us = System.convert_time_unit(d, :native, :microsecond)
       perf = add_span(perf, :http, request_name(meta), dur_us, now_us())
@@ -338,6 +340,17 @@ defmodule UpstatePhoenix.Performance do
   end
 
   def handle_http(_event, _measurements, _meta, _config), do: :ok
+
+  @doc false
+  # A raised call is a failed outbound step (class only, never the message).
+  def handle_http_exception([:finch, :request, :exception], %{duration: d}, meta, _config) do
+    UpstatePhoenix.Trace.on_http(d, meta)
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  def handle_http_exception(_event, _measurements, _meta, _config), do: :ok
 
   # Method and host only: never a path, query string or header.
   defp request_name(%{request: %{host: host} = request}) when is_binary(host) do
@@ -357,6 +370,7 @@ defmodule UpstatePhoenix.Performance do
 
   @doc """
   Records one finished request or job from its frame. `kind` is `:endpoint` or `:job`.
+  Returns `:sampled` when the request or job became the slow sample of its minute, else `:ok`.
   Never raises.
   """
   def finish(frame, kind, name, duration_ms, status, error?, now \\ System.os_time(:second))
@@ -396,12 +410,15 @@ defmodule UpstatePhoenix.Performance do
       end
 
       if perf.sampling? and not crossed? do
-        record_sample(perf, kind, minute, name, total_us, status, now)
+        kept? = record_sample(perf, kind, minute, name, total_us, status, now)
         record_hints(perf, kind, minute, name)
+        if kept?, do: :sampled, else: :ok
+      else
+        :ok
       end
+    else
+      :ok
     end
-
-    :ok
   rescue
     _ -> :ok
   end
@@ -497,6 +514,8 @@ defmodule UpstatePhoenix.Performance do
 
       :ets.insert(@table, {key, total_us, payload})
     end
+
+    keep?
   end
 
   defp sample_room? do
@@ -952,6 +971,7 @@ defmodule UpstatePhoenix.Performance do
   def attach do
     :telemetry.detach(@handler_id <> "-render")
     :telemetry.detach(@handler_id <> "-http")
+    :telemetry.detach(@handler_id <> "-http-exception")
 
     :telemetry.attach_many(
       @handler_id <> "-render",
@@ -968,6 +988,13 @@ defmodule UpstatePhoenix.Performance do
       @handler_id <> "-http",
       [:finch, :request, :stop],
       &__MODULE__.handle_http/4,
+      nil
+    )
+
+    :telemetry.attach(
+      @handler_id <> "-http-exception",
+      [:finch, :request, :exception],
+      &__MODULE__.handle_http_exception/4,
       nil
     )
   end

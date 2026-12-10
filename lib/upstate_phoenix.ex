@@ -15,6 +15,12 @@ defmodule UpstatePhoenix do
   def version, do: @version
 
   @doc """
+  Traces the request being served (see `UpstatePhoenix.Trace`). Returns whether it is traced.
+  Does nothing while tracing is off.
+  """
+  defdelegate force_trace(), to: UpstatePhoenix.Trace, as: :force
+
+  @doc """
   True for `localhost` and private IPv4/IPv6 literals (10/8, 172.16/12, 192.168/16,
   127/8, fc00::/7, ::1).
 

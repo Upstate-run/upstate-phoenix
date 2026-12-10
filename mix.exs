@@ -1,7 +1,7 @@
 defmodule UpstatePhoenix.MixProject do
   use Mix.Project
 
-  @version "0.10.1"
+  @version "0.11.0"
   @docs_url "https://upstate.cloud/docs/phoenix"
 
   def project do
@@ -40,6 +40,7 @@ defmodule UpstatePhoenix.MixProject do
       {:oban, "~> 2.17", optional: true},
       {:jason, "~> 1.4", optional: true},
       {:postgrex, ">= 0.0.0", only: :test},
+      {:req, "~> 0.5", only: :test},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
     ]
   end
