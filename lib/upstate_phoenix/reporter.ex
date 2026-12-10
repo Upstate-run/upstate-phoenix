@@ -385,11 +385,40 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   defp resend(%{pending: %{batch: batch, rest: rest}} = state) do
-    %{state | pending: nil, in_flight: start_task(batch, rest)}
+    case without_stale_performance(batch) do
+      # Nothing but expired performance detail was waiting: there is nothing left to send.
+      {:empty, minute} ->
+        %{state | pending: nil, last_perf_minute: minute || state.last_perf_minute}
+
+      batch ->
+        %{state | pending: nil, in_flight: start_task(batch, rest)}
+    end
   rescue
     error ->
       Logger.debug("upstate_phoenix: could not resend a report (#{inspect(error.__struct__)})")
       state
+  end
+
+  # Performance was switched off (even if on again since) while this batch waited for a retry:
+  # its detail is dropped and the rest goes out under the same batch id: the server counts a
+  # batch once per id, so a first attempt whose 202 was lost (and stored) is a duplicate and a
+  # first attempt that never arrived is stored without the detail, either way once. The
+  # performance cursor still moves past the dropped minutes when the batch is delivered, because
+  # the first attempt may have stored them and what is left of them after a discard is partial.
+  defp without_stale_performance(%{performance: nil} = batch), do: batch
+
+  defp without_stale_performance(batch) do
+    if Map.get(batch, :perf_epoch) == UpstatePhoenix.Performance.epoch() and
+         UpstatePhoenix.Performance.capturing?() do
+      batch
+    else
+      minute = Map.get(batch, :perf_minute)
+      batch = %{batch | performance: nil} |> Map.put(:perf_epoch, nil)
+
+      if batch.errors == [] and batch.job_runs == [] and batch.dropped == 0,
+        do: {:empty, minute},
+        else: batch
+    end
   end
 
   defp pending_size(nil), do: 0
@@ -414,6 +443,8 @@ defmodule UpstatePhoenix.Reporter do
     {items, queue, size} = take(state.queue, state.size, @max_batch)
     {items, keys} = apply_counts(items, state.keys)
     {job_runs, last_minute} = job_runs(state.last_job_minute)
+    # The epoch is read before the section, so a discard during it leaves the batch stale.
+    perf_epoch = UpstatePhoenix.Performance.epoch()
     {performance, perf_minute} = UpstatePhoenix.Performance.section(state.last_perf_minute)
     dropped = state.dropped + drained_drops()
 
@@ -426,7 +457,8 @@ defmodule UpstatePhoenix.Reporter do
         dropped: dropped,
         last_minute: last_minute,
         performance: performance,
-        perf_minute: perf_minute
+        perf_minute: perf_minute,
+        perf_epoch: perf_epoch
       }
 
       launch(%{state | queue: queue, size: size, keys: keys, dropped: 0}, batch)

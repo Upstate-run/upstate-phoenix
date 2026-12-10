@@ -1,8 +1,10 @@
 defmodule UpstatePhoenix.Settings do
   @moduledoc """
   Asks Upstate whether Error reporting is on for this environment, so an app needs no error
-  switch of its own. Used only while the app switch is unset (`:auto`, see
-  `UpstatePhoenix.Config.errors_mode/0`); a forced-on or forced-off app never asks.
+  switch of its own. Used while the app switch is unset (`:auto`, see
+  `UpstatePhoenix.Config.errors_mode/0`). An app that forces errors on (`errors: true`) still
+  asks, for the `performance` sampling level only: its error switch stays forced. An app that
+  forces errors off never asks.
 
   `GET /ingest/v1/app-reports/settings` with the health token answers
   `{"errors": "off" | "counts" | "details", "check_after": 300}`, plus, for Signals
@@ -85,6 +87,7 @@ defmodule UpstatePhoenix.Settings do
   @doc "Turns the answer `off` until the next check (a push answered `reporting_disabled`)."
   def turn_off do
     :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}])
+    UpstatePhoenix.Performance.discard()
     :ok
   rescue
     ArgumentError -> :ok
@@ -139,7 +142,7 @@ defmodule UpstatePhoenix.Settings do
 
   @impl true
   def handle_continue(:start, state) do
-    if Config.errors_mode() == :auto and not is_nil(Config.token()) do
+    if Config.errors_mode() != :off and not is_nil(Config.token()) do
       {:noreply, schedule(state, first_check_ms())}
     else
       {:noreply, state}
@@ -194,7 +197,7 @@ defmodule UpstatePhoenix.Settings do
   # Settings are read here, in the server, when the request starts; the task only transmits.
   defp start_check(state) do
     cond do
-      Config.errors_mode() != :auto or is_nil(Config.token()) ->
+      Config.errors_mode() == :off or is_nil(Config.token()) ->
         # Switched off or token gone since boot: nothing is asked, and nothing is allowed.
         turn_off()
         reply(state)
@@ -264,6 +267,8 @@ defmodule UpstatePhoenix.Settings do
         _ -> :failed
       end
 
+    previous_performance = performance()
+
     performance =
       case {outcome, result} do
         {{:mode, _, _}, {:ok, _status, body}} -> performance_from(body)
@@ -271,16 +276,24 @@ defmodule UpstatePhoenix.Settings do
         _ -> performance()
       end
 
+    # The off answer is published before the detail is discarded, so nothing that starts
+    # during the discard can still see performance on.
     :ets.insert(@table, {:performance, performance})
+
+    if performance.breakdown == false and previous_performance.breakdown,
+      do: UpstatePhoenix.Performance.discard()
+
+    # A forced-on app keeps its switch; the answer only decides the performance level.
+    auto? = Config.errors_mode() == :auto
 
     state =
       case outcome do
         {:mode, mode, check_after} ->
-          :ets.insert(@table, {:mode, mode})
+          if auto?, do: :ets.insert(@table, {:mode, mode})
           schedule(%{state | failures: 0, check_after: check_after}, ms(check_after))
 
         :rejected ->
-          :ets.insert(@table, {:mode, :off})
+          if auto?, do: :ets.insert(@table, {:mode, :off})
           schedule(%{state | failures: 0}, ms(@rejected_wait))
 
         :failed ->

@@ -1,0 +1,244 @@
+defmodule UpstatePhoenix.SqlText do
+  @moduledoc false
+
+  # Reduces a statement to its shape (no literals, no bind values) for performance spans and
+  # N+1 hints, or withholds it. Everything is decided in this VM and fails closed: a statement
+  # this scanner cannot read with certainty is replaced by `@withheld`, and so is any text
+  # that does not pass the output check afterwards.
+
+  @withheld "[query withheld]"
+  @max_scan 4096
+  @dialects [:postgres, :mysql, :sqlite]
+
+  def withheld, do: @withheld
+
+  @doc "`:postgres`, `:mysql`, `:sqlite` or `:other` from an Ecto repo or adapter module."
+  def dialect_of(repo) when is_atom(repo) and not is_nil(repo) do
+    key = {__MODULE__, :dialect, repo}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        dialect = classify(adapter_name(repo))
+        :persistent_term.put(key, dialect)
+        dialect
+
+      dialect ->
+        dialect
+    end
+  rescue
+    _ -> :other
+  end
+
+  def dialect_of(_), do: :other
+
+  defp adapter_name(repo) do
+    adapter =
+      if function_exported?(repo, :__adapter__, 0), do: repo.__adapter__(), else: repo
+
+    Atom.to_string(adapter)
+  end
+
+  @doc false
+  def classify(name) when is_binary(name) do
+    cond do
+      Regex.match?(~r/postg/i, name) -> :postgres
+      Regex.match?(~r/mysql|myxql|trilogy/i, name) -> :mysql
+      Regex.match?(~r/sqlite|exqlite/i, name) -> :sqlite
+      true -> :other
+    end
+  end
+
+  @doc "The statement with every value removed, or the withheld marker. Unknown dialects get no text."
+  def normalize(sql, dialect) when dialect in @dialects, do: scan(sql, dialect)
+  def normalize(_sql, _dialect), do: @withheld
+
+  @doc "The same scan for an unknown dialect, used only to tell shapes apart locally (never sent)."
+  def shape_text(sql, dialect),
+    do: scan(sql, if(dialect in @dialects, do: dialect, else: :sqlite))
+
+  @doc "Normalised, scrubbed and checked again: the text a span or hint may carry."
+  def text(sql, dialect) do
+    text = sql |> normalize(dialect) |> UpstatePhoenix.Scrubber.message()
+    if safe_output?(text), do: text, else: @withheld
+  end
+
+  ## Scanning
+
+  defp scan(sql, dialect) do
+    s = sql |> to_string() |> clip()
+
+    cond do
+      # Raw-input gate: a `$` that is not a `$<digits>` placeholder, a backslash or any
+      # non-ASCII byte could start a quoting form this scanner does not know.
+      not ascii?(s) or Regex.match?(rx(:raw_gate), s) ->
+        @withheld
+
+      true ->
+        s = strip_edge_comments(s)
+
+        cond do
+          not Regex.match?(rx(:data_statement), s) -> @withheld
+          String.contains?(Regex.replace(rx(:trailing_semicolon), s, ""), ";") -> @withheld
+          ambiguous?(s) -> @withheld
+          true -> reduce(s, dialect)
+        end
+    end
+  end
+
+  defp clip(s) do
+    if byte_size(s) > @max_scan, do: binary_part(s, 0, @max_scan), else: s
+  end
+
+  defp ascii?(<<>>), do: true
+  defp ascii?(<<c, rest::binary>>) when c < 128, do: ascii?(rest)
+  defp ascii?(_), do: false
+
+  defp reduce(s, dialect) do
+    s =
+      Regex.replace(rx({:literals, dialect}), s, fn m ->
+        cond do
+          String.starts_with?(m, ["-", "#", "/*"]) ->
+            " "
+
+          String.starts_with?(m, "\x22") and dialect == :postgres and
+              Regex.match?(rx(:plain_identifier), m) ->
+            m
+
+          String.starts_with?(m, ["`", "["]) and Regex.match?(rx(:plain_quoted_name), m) ->
+            m
+
+          true ->
+            "?"
+        end
+      end)
+
+    s =
+      s
+      |> then(&Regex.replace(rx(:placeholder_list), &1, "?"))
+      |> then(&Regex.replace(rx(:whitespace), &1, " "))
+      |> String.trim()
+
+    if safe_output?(s), do: s, else: @withheld
+  end
+
+  # A leading or trailing comment with plain text in it (the usual query-tag comment) reads
+  # the same on every dialect, so it can go without ruling the statement ambiguous.
+  defp strip_edge_comments(s) do
+    s
+    |> then(&Regex.replace(rx(:leading_comment), &1, "", global: false))
+    |> then(&Regex.replace(rx(:trailing_block_comment), &1, "", global: false))
+    |> then(&Regex.replace(rx(:trailing_line_comment), &1, "", global: false))
+  end
+
+  # A statement with a quote and also anything one dialect could read differently (comment
+  # markers, backticks, brackets, `$tag`, control characters, a double quote that is not a plain
+  # identifier) is withheld whole rather than guessed at.
+  defp ambiguous?(s) do
+    Regex.match?(rx(:ambiguity_markers), s) and
+      (String.contains?(s, "'") or
+         String.contains?(Regex.replace(rx(:plain_double_quoted), s, ""), "\x22"))
+  end
+
+  @doc "Output gate: ASCII identifiers, `?`, operators, punctuation and plain quoted names only."
+  def safe_output?(text) when is_binary(text) do
+    ascii?(text) and Regex.match?(rx(:safe_output), text) and
+      not Regex.match?(rx(:digit_outside_name), text)
+  end
+
+  def safe_output?(_), do: false
+
+  ## Regular expressions (compiled once, kept in :persistent_term)
+
+  defp rx(key) do
+    case :persistent_term.get({__MODULE__, key}, nil) do
+      nil ->
+        regex = build(key)
+        :persistent_term.put({__MODULE__, key}, regex)
+        regex
+
+      regex ->
+        regex
+    end
+  end
+
+  # A `$` that is not `$<digits>`, a backslash, or any non-ASCII byte.
+  defp build(:raw_gate), do: Regex.compile!(~S"\$(?!\d)|\\|[^\x00-\x7f]", "s")
+
+  defp build(:data_statement),
+    do:
+      Regex.compile!(
+        ~S"\A\s*\(*\s*(?:select|insert|update|delete|with|merge)(?![A-Za-z0-9_])",
+        "i"
+      )
+
+  defp build(:trailing_semicolon), do: Regex.compile!(~S";\s*\z")
+
+  defp build(:ambiguity_markers),
+    do: Regex.compile!(~S"--|/\*|\*/|#|`|\[|\$[^\d\s]|[\r\f\x0b\x00-\x08\x0e-\x1f]")
+
+  defp build(:plain_double_quoted), do: Regex.compile!(~S'"[A-Za-z_][A-Za-z0-9_$]*"')
+  defp build(:plain_identifier), do: Regex.compile!(~S'\A"[A-Za-z_][A-Za-z0-9_$]*"\z')
+
+  defp build(:plain_quoted_name),
+    do: Regex.compile!(~S"\A(?:`[A-Za-z_][A-Za-z0-9_$]*`|\[[A-Za-z_][A-Za-z0-9_$]*\])\z")
+
+  defp build(:placeholder_list), do: Regex.compile!(~S"\?(?:\s*,\s*\?)+")
+  defp build(:whitespace), do: Regex.compile!(~S"\s+")
+
+  defp build(:leading_comment), do: Regex.compile!(~S"\A\s*/\*[^'\x22\\/*]*\*/\s*")
+  defp build(:trailing_block_comment), do: Regex.compile!(~S"\s*/\*[^'\x22\\/*]*\*/\s*;?\s*\z")
+  defp build(:trailing_line_comment), do: Regex.compile!(~S"\s*--[ \t][^\r\n'\x22\\]*\z")
+
+  defp build(:digit_outside_name), do: Regex.compile!(~S"(?<![A-Za-z0-9_])\d")
+
+  # Identifiers (a letter or `_`, then letters, digits, `_`), operators and punctuation, and
+  # plain quoted names. Possessive, so a failing text is rejected without backtracking.
+  defp build(:safe_output) do
+    Regex.compile!(
+      ~S"\A(?:[A-Za-z_][A-Za-z0-9_]*+|[?\s(),.;*=<>!+\-/%|&^~:@]|\x22[A-Za-z_][A-Za-z0-9_]*\x22|`[A-Za-z_][A-Za-z0-9_]*`|\[[A-Za-z_][A-Za-z0-9_]*\])*+\z"
+    )
+  end
+
+  # What is removed, by dialect. Strings run to the end of the text when unterminated. Double
+  # quotes are an identifier only on PostgreSQL (on MySQL and SQLite they can be a string, so
+  # they go). Block comments nest on PostgreSQL only. Backticks quote on MySQL and SQLite,
+  # square brackets on SQLite only. PostgreSQL `--` ends at CR or LF; MySQL `--` needs
+  # whitespace after it and ends at LF. Dollar quoting never reaches here: the raw-input gate
+  # withholds any `$` that is not a placeholder.
+  defp build({:literals, dialect}) do
+    nested = ~S"(?<c>/\*(?:(?!/\*|\*/).|(?&c))*+(?:\*/|\z))"
+    flat = ~S"/\*.*?(?:\*/|\z)"
+    single = ~S"'(?:[^']++|'')*+(?:'|\z)"
+    double = ~S'"(?:[^"]++|"")*+(?:"|\z)'
+    backtick = ~S"`(?:[^`]++|``)*+(?:`|\z)"
+    bracket = ~S"\[[^\]]*+(?:\]|\z)"
+
+    common =
+      ~S"\$\d+|\b(?:0[xXbBoO][0-9a-fA-F_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)\b|(?<!\w)\.\d[\d_]*(?:[eE][+-]?\d[\d_]*)?\b"
+
+    source =
+      case dialect do
+        :postgres ->
+          Enum.join([~S"--[^\r\n]*", nested, single, double, common], "|")
+
+        :mysql ->
+          Enum.join(
+            [
+              ~S"--(?=[\s\x00-\x1f]|\z)[^\n]*",
+              ~S"#[^\n]*",
+              flat,
+              backtick,
+              single,
+              double,
+              common
+            ],
+            "|"
+          )
+
+        :sqlite ->
+          Enum.join([~S"--[^\n]*", flat, backtick, bracket, single, double, common], "|")
+      end
+
+    Regex.compile!(source, "s")
+  end
+end

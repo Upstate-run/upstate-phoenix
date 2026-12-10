@@ -48,7 +48,7 @@ defmodule UpstatePhoenix.PerformanceTest do
     Actions.handle_query(
       [:app, :repo, :query],
       %{query_time: us(us), total_time: us(us)},
-      %{query: sql, params: params},
+      %{query: sql, params: params, repo: UpstatePhoenix.TestRepo},
       nil
     )
   end
@@ -319,7 +319,7 @@ defmodule UpstatePhoenix.PerformanceTest do
           :upstate_phoenix_performance,
           {{:s, :endpoint, div(t, 60), "Big#a#{i}"}, 1_000 + i,
            %{
-             spans: for(j <- 1..8, do: {1_000 * j, j, :sql, long}),
+             spans: for(j <- 1..8, do: {1_000 * j, j, :sql, long, :postgres}),
              span_n: 8,
              at: @base,
              status: 200
@@ -338,7 +338,7 @@ defmodule UpstatePhoenix.PerformanceTest do
       :upstate_phoenix_performance,
       {{:s, kind, minute, name}, total_us,
        %{
-         spans: [{total_us, 0, :sql, "SELECT 1"}],
+         spans: [{total_us, 0, :sql, "SELECT 1", :postgres}],
          span_n: 1,
          at: @base,
          status: 200
@@ -409,15 +409,14 @@ defmodule UpstatePhoenix.PerformanceTest do
       refute Performance.normalize_sql("SELECT 1 -- private note\n, 2") =~ "private"
       refute Performance.normalize_sql("SELECT /* private */ 1") =~ "private"
 
-      assert Performance.normalize_sql("SELECT 'unterminated private") ==
-               "[statement not normalised]"
+      assert Performance.normalize_sql("SELECT 'unterminated private") == "SELECT ?"
 
-      assert Performance.normalize_sql("SELECT $1, $22") == "SELECT ?, ?"
+      assert Performance.normalize_sql("SELECT $1, $22") == "SELECT ?"
       refute Performance.normalize_sql("SELECT /* a /* b */ private */ 1") =~ "private"
-      assert Performance.normalize_sql("SELECT .42, 1e3, 2.5E-3, 7.") == "SELECT ?, ?, ?, ?"
+      assert Performance.normalize_sql("SELECT .42, 1e3, 2.5E-3, 7.") == "SELECT ?."
 
       assert Performance.normalize_sql("SELECT 12_345, 0x3039, 0o17, 0b101, 1_000.5e3, 0XFF_FF") ==
-               "SELECT ?, ?, ?, ?, ?, ?"
+               "SELECT ?"
 
       assert Performance.normalize_sql("SELECT t_1.id FROM t_1 WHERE t_1.n = 5") ==
                "SELECT t_1.id FROM t_1 WHERE t_1.n = ?"

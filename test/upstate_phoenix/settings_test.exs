@@ -364,16 +364,53 @@ defmodule UpstatePhoenix.SettingsTest do
       assert %{size: 0} = Reporter.state()
     end
 
-    test "on captures without asking", ctx do
+    test "on keeps its switch and asks only for the performance level", ctx do
       Application.put_env(:upstate_phoenix, :errors, true)
       Application.put_env(:upstate_phoenix, :settings_first_check_ms, 10)
-      answer(ctx, [ok("off")])
+      answer(ctx, [{:ok, 200, ~s({"errors":"counts","performance":"all","check_after":300})}])
       restart()
 
-      refute_receive {:settings_request, _, _}, 200
+      assert_receive {:settings_request, _, _}, 500
+      assert eventually(fn -> Settings.performance() == %{breakdown: true, sampling: :all} end)
       assert Config.errors_enabled?()
+      assert Settings.mode() == :off
       Reporter.report(item(1))
       assert %{size: 1} = Reporter.state()
+    end
+
+    test "on still captures when the answer says errors are off", ctx do
+      Application.put_env(:upstate_phoenix, :errors, true)
+      Application.put_env(:upstate_phoenix, :settings_first_check_ms, 10)
+      answer(ctx, [{:ok, 200, ~s({"errors":"off","performance":"all","check_after":300})}])
+      restart()
+
+      assert_receive {:settings_request, _, _}, 500
+      assert eventually(fn -> Settings.state().check_after == 300 end)
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+      assert Config.errors_enabled?()
+    end
+
+    test "on and performance switched off in the app: nothing is collected", ctx do
+      Application.put_env(:upstate_phoenix, :errors, true)
+      Application.put_env(:upstate_phoenix, :performance, false)
+      on_exit(fn -> Application.delete_env(:upstate_phoenix, :performance) end)
+      Application.put_env(:upstate_phoenix, :settings_first_check_ms, 10)
+      answer(ctx, [{:ok, 200, ~s({"errors":"counts","performance":"all","check_after":300})}])
+      restart()
+
+      assert_receive {:settings_request, _, _}, 500
+      Process.sleep(100)
+      assert Settings.performance() == %{breakdown: false, sampling: :off}
+    end
+
+    test "a forced-on app turned off in Upstate keeps its switch on a rejected answer", ctx do
+      Application.put_env(:upstate_phoenix, :errors, true)
+      Application.put_env(:upstate_phoenix, :settings_first_check_ms, 10)
+      answer(ctx, [{:ok, 404, ""}])
+      restart()
+
+      assert_receive {:settings_request, _, _}, 500
+      assert Config.errors_enabled?()
     end
   end
 

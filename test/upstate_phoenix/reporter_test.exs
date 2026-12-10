@@ -475,6 +475,42 @@ defmodule UpstatePhoenix.ReporterTest do
       refute_receive {:request, _, _, _}, 100
     end
 
+    test "a retry waiting when performance was switched off is resent without it, under the same id",
+         ctx do
+      respond(ctx, [{:ok, 503, nil, nil}])
+      Reporter.report(item(1))
+      :ok = Reporter.flush()
+      assert_receive {:request, _, _, first}
+      {:ok, first} = UpstatePhoenix.JSON.decode(first)
+      assert first["performance"]
+
+      # Off and on again before the retry: what was collected before is not sent.
+      UpstatePhoenix.Performance.discard()
+      :ok = Reporter.flush()
+      assert_receive {:request, _, _, second}
+      {:ok, second} = UpstatePhoenix.JSON.decode(second)
+      refute Map.has_key?(second, "performance")
+      assert [%{"class" => "E1"}] = second["errors"]
+      assert second["batch_id"] == first["batch_id"]
+
+      # The dropped minutes are not sent again once performance is back on.
+      level_on = %{breakdown: true, sampling: :above_p95}
+      :ets.insert(:upstate_phoenix_settings, {:performance, level_on})
+      :ok = Reporter.flush()
+      refute_receive {:request, _, _, _}, 100
+    end
+
+    test "a retry holding only performance detail that is no longer allowed is not resent", ctx do
+      respond(ctx, [{:ok, 503, nil, nil}])
+      :ok = Reporter.flush()
+      assert_receive {:request, _, _, _}
+
+      :ets.insert(:upstate_phoenix_settings, {:performance, %{breakdown: false, sampling: :off}})
+      :ok = Reporter.flush()
+      refute_receive {:request, _, _, _}, 100
+      assert %{size: 0} = Reporter.state()
+    end
+
     test "nothing is sent when performance is off in Upstate" do
       :ets.insert(:upstate_phoenix_settings, {:performance, %{breakdown: false, sampling: :off}})
       :ok = Reporter.flush()

@@ -27,6 +27,9 @@ defmodule UpstatePhoenix.Performance do
   (at most 8 spans, the longest; the rest are counted in `spans_dropped`; at most 16 KB). SQL
   text is normalised before it is sent: string and number literals, `$n` placeholders and
   lists collapse to `?`, then it is scrubbed (`UpstatePhoenix.Scrubber`) and cut to 1,024 bytes.
+  A statement that cannot be reduced with certainty on its database's dialect is sent as
+  `[query withheld]` (its duration is kept), and so is every statement of an unrecognised
+  adapter. HTTP spans show `[ip]` for a host that is an IP address.
   Which windows are sent depends on the environment's sampling level:
 
     * `slowest`: at most 3 endpoints an hour, the first windows to qualify;
@@ -49,7 +52,7 @@ defmodule UpstatePhoenix.Performance do
 
   use GenServer
 
-  alias UpstatePhoenix.{Actions, JobRuns, Scrubber, Settings}
+  alias UpstatePhoenix.{Actions, JobRuns, Scrubber, Settings, SqlText}
 
   @table :upstate_phoenix_performance
   # Shared with UpstatePhoenix.Actions: one per-request frame in the process dictionary.
@@ -68,7 +71,7 @@ defmodule UpstatePhoenix.Performance do
   @max_hint_query 512
   @max_raw_name 4_096
   @too_long "[statement too long]"
-  @unparsed "[statement not normalised]"
+  @epoch_key :epoch
   @max_endpoint_rows 200
   @max_job_rows 100
   @max_wire_samples 20
@@ -109,9 +112,14 @@ defmodule UpstatePhoenix.Performance do
   per-request frame `UpstatePhoenix.Actions` keeps in the process dictionary.
   """
   def new_frame do
+    # The epoch is read before the switch, so a frame that sees "on" and then a discard is
+    # stale rather than current.
+    epoch = epoch()
+
     if capturing?() do
       %{
         t0: now_us(),
+        epoch: epoch,
         view_us: 0,
         http_us: 0,
         spans: [],
@@ -171,8 +179,10 @@ defmodule UpstatePhoenix.Performance do
   # Called by Actions for every Ecto query in a process that has a frame.
   def on_query(%{perf: %{} = perf} = frame, db_us, measurements, metadata) do
     total_us = query_us(measurements, db_us)
-    perf = add_span(perf, :sql, Map.get(metadata, :query), total_us, now_us())
-    perf = if perf.sampling?, do: track_n1(perf, metadata, total_us), else: perf
+    # The repo is kept as it came; its dialect is resolved only when a span or hint is built.
+    repo = Map.get(metadata, :repo)
+    perf = add_span(perf, :sql, Map.get(metadata, :query), total_us, now_us(), repo)
+    perf = if perf.sampling?, do: track_n1(perf, metadata, total_us, repo), else: perf
     %{frame | perf: perf}
   rescue
     _ -> frame
@@ -187,13 +197,15 @@ defmodule UpstatePhoenix.Performance do
 
   # Keeps the 8 longest spans. Once full, a span shorter than the shortest kept (`min_dur`) costs
   # one comparison.
-  defp add_span(%{span_n: n, min_dur: min} = perf, _kind, _name, dur_us, _now)
+  defp add_span(perf, kind, name, dur_us, now, dialect \\ nil)
+
+  defp add_span(%{span_n: n, min_dur: min} = perf, _kind, _name, dur_us, _now, _dialect)
        when n >= @max_spans and dur_us <= min,
        do: %{perf | span_n: n + 1}
 
-  defp add_span(perf, kind, name, dur_us, now) when is_binary(name) do
+  defp add_span(perf, kind, name, dur_us, now, dialect) when is_binary(name) do
     raw = if byte_size(name) > @max_raw_name, do: @too_long, else: name
-    span = {dur_us, max(now - dur_us - perf.t0, 0), kind, raw}
+    span = {dur_us, max(now - dur_us - perf.t0, 0), kind, raw, dialect}
     n = perf.span_n + 1
 
     spans =
@@ -208,16 +220,19 @@ defmodule UpstatePhoenix.Performance do
     %{perf | spans: spans, span_n: n, min_dur: min_dur}
   end
 
-  defp add_span(perf, _kind, _name, _dur_us, _now), do: perf
+  defp add_span(perf, _kind, _name, _dur_us, _now, _dialect), do: perf
 
   # One cons per query, grouped when the request finishes (and only if it ran 5 or more).
-  defp track_n1(%{n1_n: n} = perf, _metadata, _total_us) when n >= @n1_entries, do: perf
+  defp track_n1(%{n1_n: n} = perf, _metadata, _total_us, _repo) when n >= @n1_entries, do: perf
 
-  defp track_n1(%{n1: n1, n1_n: n} = perf, metadata, total_us) do
+  defp track_n1(%{n1: n1, n1_n: n} = perf, metadata, total_us, repo) do
     case Map.get(metadata, :query) do
       query when is_binary(query) and byte_size(query) <= @max_raw_name ->
-        entry =
-          {:erlang.phash2(query), :erlang.phash2(Map.get(metadata, :params)), total_us, query}
+        # The bind signature is mixed with the statement text, so statements that differ only
+        # in an inline literal count as distinct, as different binds do.
+        text_hash = :erlang.phash2(query)
+        signature = Bitwise.bxor(text_hash, :erlang.phash2(Map.get(metadata, :params)))
+        entry = {{text_hash, repo}, signature, total_us, {query, repo}}
 
         %{perf | n1: [entry | n1], n1_n: n + 1}
 
@@ -243,12 +258,17 @@ defmodule UpstatePhoenix.Performance do
           acc
       end
     end)
-    |> Enum.reduce(%{}, fn {qhash, {count, us, binds, query}}, acc ->
-      fp = cached_fingerprint(qhash, query)
+    |> Enum.reduce(%{}, fn {qhash, {count, us, binds, {query, repo} = stmt}}, acc ->
+      case cached_fingerprint(qhash, query, repo) do
+        # A withheld statement has no shape: it is never part of a hint.
+        nil ->
+          acc
 
-      Map.update(acc, fp, {count, us, binds, query, fp}, fn {c, u, bs, q, f} ->
-        {c + count, u + us, MapSet.union(bs, binds), q, f}
-      end)
+        fp ->
+          Map.update(acc, fp, {count, us, binds, stmt, fp}, fn {c, u, bs, q, f} ->
+            {c + count, u + us, MapSet.union(bs, binds), q, f}
+          end)
+      end
     end)
   end
 
@@ -308,7 +328,7 @@ defmodule UpstatePhoenix.Performance do
   def handle_http([:finch, :request, :stop], %{duration: d}, meta, _config) do
     with %{perf: %{} = perf} = frame <- Process.get(@frame_key) do
       dur_us = System.convert_time_unit(d, :native, :microsecond)
-      perf = add_span(perf, :http, http_name(meta), dur_us, now_us())
+      perf = add_span(perf, :http, request_name(meta), dur_us, now_us())
       Process.put(@frame_key, %{frame | perf: %{perf | http_us: perf.http_us + dur_us}})
     end
 
@@ -320,7 +340,7 @@ defmodule UpstatePhoenix.Performance do
   def handle_http(_event, _measurements, _meta, _config), do: :ok
 
   # Method and host only: never a path, query string or header.
-  defp http_name(%{request: %{host: host} = request}) when is_binary(host) do
+  defp request_name(%{request: %{host: host} = request}) when is_binary(host) do
     method =
       case Map.get(request, :method) do
         method when is_binary(method) -> method
@@ -328,10 +348,10 @@ defmodule UpstatePhoenix.Performance do
         _ -> ""
       end
 
-    String.trim("#{method} #{host}")
+    http_name(method, host)
   end
 
-  defp http_name(_), do: "HTTP"
+  defp request_name(_), do: "HTTP"
 
   ## Recording (when a request or job finishes)
 
@@ -345,21 +365,37 @@ defmodule UpstatePhoenix.Performance do
     if :ets.whereis(@table) != :undefined and is_binary(name) do
       minute = div(now, 60)
       total_us = round(duration_ms * 1000)
-      db_us = frame.db_us
+      # A request or job that began before performance was switched off (and perhaps on again)
+      # contributes no trace-derived timings and no detail; its counts still count.
+      current_epoch = epoch()
+      crossed? = Map.get(perf, :epoch) != current_epoch
+      db_us = if crossed? and kind == :job, do: 0, else: frame.db_us
+      view_us = if crossed?, do: 0, else: perf.view_us
+      http_us = if crossed?, do: 0, else: perf.http_us
 
       if admit?(kind, minute, name) do
         :ets.update_counter(@table, {:r, kind, minute, name}, [
           {2, 1},
           {3, total_us},
           {4, db_us},
-          {5, perf.view_us},
-          {6, perf.http_us},
+          {5, view_us},
+          {6, http_us},
           {7, if(error?, do: 1, else: 0)},
           {8 + Actions.bucket_index(duration_ms), 1}
         ])
+
+        # Performance went off while these writes ran: take back what this request added.
+        if not crossed? and Map.get(perf, :epoch) != epoch() do
+          :ets.update_counter(
+            @table,
+            {:r, kind, minute, name},
+            [{5, -view_us, 0, 0}, {6, -http_us, 0, 0}] ++
+              if(kind == :job, do: [{4, -db_us, 0, 0}], else: [])
+          )
+        end
       end
 
-      if perf.sampling? do
+      if perf.sampling? and not crossed? do
         record_sample(perf, kind, minute, name, total_us, status, now)
         record_hints(perf, kind, minute, name)
       end
@@ -371,6 +407,52 @@ defmodule UpstatePhoenix.Performance do
   end
 
   def finish(_frame, _kind, _name, _duration_ms, _status, _error?, _now), do: :ok
+
+  @doc false
+  # Changes whenever collected detail is thrown away, so a frame that began before cannot add
+  # to what is held after.
+  def epoch do
+    case :ets.lookup(@table, @epoch_key) do
+      [{_, n}] -> n
+      _ -> 0
+    end
+  rescue
+    ArgumentError -> 0
+  end
+
+  @doc """
+  Performance went off: drops samples and hints and clears the timings that traces produced
+  (view and HTTP time, and a job's database time) from the held rollups. Counts, totals,
+  errors and duration buckets are the ordinary health numbers and stay. Never raises.
+  """
+  def discard do
+    if :ets.whereis(@table) != :undefined do
+      :ets.update_counter(@table, @epoch_key, 1, {@epoch_key, 0})
+
+      for row <- :ets.tab2list(@table) do
+        case elem(row, 0) do
+          {:r, kind, _minute, _name} = key ->
+            :ets.update_element(
+              @table,
+              key,
+              [{5, 0}, {6, 0}] ++ if(kind == :job, do: [{4, 0}], else: [])
+            )
+
+          key when is_tuple(key) and elem(key, 0) in [:s, :h, :fp] ->
+            :ets.delete(@table, key)
+
+          _ ->
+            :ok
+        end
+      end
+
+      :ets.insert(@table, [{:samples, 0}, {:hints, 0}, {:fps, 0}])
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
 
   defp admit?(kind, minute, name) do
     key = {:r, kind, minute, name}
@@ -406,6 +488,7 @@ defmodule UpstatePhoenix.Performance do
 
     if keep? do
       payload = %{
+        epoch: perf.epoch,
         spans: perf.spans,
         span_n: perf.span_n,
         at: at,
@@ -422,7 +505,7 @@ defmodule UpstatePhoenix.Performance do
 
   defp record_hints(%{n1_n: n}, _kind, _minute, _name) when n < @n1_min_repeats, do: :ok
 
-  defp record_hints(%{n1: entries}, kind, minute, name) do
+  defp record_hints(%{n1: entries, epoch: epoch}, kind, minute, name) do
     entries
     |> group_n1()
     |> Enum.filter(fn {_, {count, _us, binds, _q, _fp}} ->
@@ -439,18 +522,23 @@ defmodule UpstatePhoenix.Performance do
           [] -> :ets.update_counter(@table, :hints, 1, {:hints, 0}) <= @max_hints
         end
 
-      if keep?, do: :ets.insert(@table, {key, count, MapSet.size(binds), us, query})
+      if keep?,
+        do:
+          :ets.insert(
+            @table,
+            {key, count, MapSet.size(binds), us, {elem(query, 0), elem(query, 1), epoch}}
+          )
     end)
   end
 
   # Statements repeat, so a normalised fingerprint is remembered (at most 500 of them).
-  defp cached_fingerprint(qhash, query) do
+  defp cached_fingerprint(qhash, query, repo) do
     case :ets.lookup(@table, {:fp, qhash}) do
       [{_, fp}] ->
         fp
 
       [] ->
-        fp = fingerprint(query)
+        fp = fingerprint(query, SqlText.dialect_of(repo))
 
         if :ets.update_counter(@table, :fps, 1, {:fps, 0}) <= @max_fingerprints,
           do: :ets.insert(@table, {{:fp, qhash}, fp})
@@ -462,134 +550,58 @@ defmodule UpstatePhoenix.Performance do
   ## Normalising statements
 
   @doc """
-  The statement with every value removed: string literals (plain, `E'..'`, dollar-quoted),
-  number literals and `$n` placeholders become `?`, comments are dropped, lists of `?`
-  collapse to one, whitespace collapses. Fails closed: a statement that cannot be read to the
-  end, or that still holds a quote afterwards, becomes a fixed placeholder.
+  The statement with every value removed (string and number literals, `$n` placeholders and
+  comments become `?` or nothing, lists of `?` collapse to one), or `"[query withheld]"`.
+  A statement is withheld when it is not a data statement, holds more than one statement, or
+  cannot be read with certainty on the dialect (`:postgres`, `:mysql` or `:sqlite`). Any other
+  dialect is always withheld.
   """
-  def normalize_sql(sql) when is_binary(sql) do
-    case strip_literals(sql, [], 0) do
-      {:ok, text} ->
-        text =
-          text
-          |> String.replace(
-            ~r/(?<![\w."$])[-+]?(?:0[xXoObB][0-9A-Fa-f_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][-+]?\d[\d_]*)?)(?![\w."])/,
-            "?"
-          )
-          |> String.replace(~r/\(\s*\?(?:\s*,\s*\?)+\s*\)/, "(?)")
-          |> String.replace(~r/\s+/, " ")
-          |> String.trim()
+  def normalize_sql(sql, dialect \\ :postgres), do: SqlText.normalize(sql, dialect)
 
-        if String.contains?(text, ["'", "$$"]), do: @unparsed, else: text
+  @doc """
+  A short stable id of a statement's shape, or `nil` when the statement is withheld (it has no
+  shape to count). Computed for any dialect and never sent as text.
+  """
+  def fingerprint(sql, dialect \\ :postgres) do
+    case SqlText.shape_text(sql, dialect) do
+      "[query withheld]" ->
+        nil
 
-      :error ->
-        @unparsed
-    end
-  rescue
-    _ -> @unparsed
-  end
-
-  def normalize_sql(_), do: ""
-
-  # One pass over the bytes; `prev` is the previous byte, to tell `E'..'` from `name'..'`.
-  defp strip_literals(<<>>, acc, _prev), do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
-
-  defp strip_literals(<<e, ?', rest::binary>>, acc, prev)
-       when e in [?e, ?E] and prev not in ?a..?z and prev not in ?A..?Z and prev not in ?0..?9 and
-              prev != ?_ do
-    with {:ok, rest} <- skip_quoted(rest, true), do: strip_literals(rest, ["?" | acc], ?')
-  end
-
-  defp strip_literals(<<?', rest::binary>>, acc, _prev) do
-    with {:ok, rest} <- skip_quoted(rest, false), do: strip_literals(rest, ["?" | acc], ?')
-  end
-
-  defp strip_literals(<<?", rest::binary>>, acc, _prev) do
-    case skip_identifier(rest, ["\""]) do
-      {:ok, ident, rest} -> strip_literals(rest, [ident | acc], ?")
-      :error -> :error
+      shape ->
+        :crypto.hash(:sha256, shape) |> binary_part(0, 8) |> Base.encode16(case: :lower)
     end
   end
 
-  defp strip_literals(<<"--", rest::binary>>, acc, _prev) do
-    case :binary.split(rest, "\n") do
-      [_comment, rest] -> strip_literals(rest, [" " | acc], ?\s)
-      [_comment] -> strip_literals(<<>>, acc, ?\s)
-    end
+  @doc false
+  def sql_text(sql, dialect), do: SqlText.text(sql, dialect)
+
+  defp span_text(:sql, @too_long, _dialect), do: @too_long
+
+  defp span_text(:sql, raw, repo),
+    do: raw |> SqlText.text(SqlText.dialect_of(repo)) |> Scrubber.cut(@max_span_name)
+
+  defp span_text(_kind, raw, _dialect),
+    do: raw |> Scrubber.message() |> Scrubber.cut(@max_span_name)
+
+  @doc """
+  `METHOD host` for an outbound call. A host that is an IP address, however written (IPv4,
+  IPv6 with or without brackets or a zone, IPv4-mapped, or a numeric form such as `2130706433`
+  or `0x7f.1`), is `[ip]`; host names are kept.
+  """
+  def http_name(method, host) do
+    host = host |> to_string() |> String.trim()
+    shown = if ip_host?(host), do: "[ip]", else: host
+    String.trim("#{method |> to_string() |> String.trim()} #{shown}")
   end
 
-  defp strip_literals(<<"/*", rest::binary>>, acc, _prev) do
-    with {:ok, rest} <- skip_comment(rest, 1), do: strip_literals(rest, [" " | acc], ?\s)
+  @doc false
+  def ip_host?(host) do
+    bare = host |> String.trim_leading("[") |> String.trim_trailing("]")
+
+    String.contains?(bare, ":") or
+      Regex.match?(~r/\A(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*\z/i, bare) or
+      match?({:ok, _}, :inet.parse_address(String.to_charlist(bare)))
   end
-
-  # `$1` is a placeholder; `$$..$$` and `$tag$..$tag$` are string literals.
-  defp strip_literals(<<?$, d, rest::binary>>, acc, _prev) when d in ?0..?9 do
-    strip_literals(Regex.replace(~r/\A\d+/, rest, ""), ["?" | acc], ?$)
-  end
-
-  defp strip_literals(<<?$, rest::binary>>, acc, _prev) do
-    case Regex.run(~r/\A([A-Za-z_][A-Za-z0-9_]*)?\$/, rest) do
-      nil ->
-        strip_literals(rest, ["$" | acc], ?$)
-
-      [whole] ->
-        dollar_quoted(
-          "",
-          binary_part(rest, byte_size(whole), byte_size(rest) - byte_size(whole)),
-          acc
-        )
-
-      [whole, tag] ->
-        dollar_quoted(
-          tag,
-          binary_part(rest, byte_size(whole), byte_size(rest) - byte_size(whole)),
-          acc
-        )
-    end
-  end
-
-  defp strip_literals(<<c, rest::binary>>, acc, _prev), do: strip_literals(rest, [<<c>> | acc], c)
-
-  defp dollar_quoted(tag, rest, acc) do
-    case :binary.split(rest, "$" <> tag <> "$") do
-      [_literal, rest] -> strip_literals(rest, ["?" | acc], ?$)
-      _ -> :error
-    end
-  end
-
-  # After an opening quote: to the closing one. `''` is an escaped quote, and in an `E` string a
-  # backslash escapes the next byte.
-  defp skip_quoted(<<?\\, _, rest::binary>>, true), do: skip_quoted(rest, true)
-  defp skip_quoted(<<?', ?', rest::binary>>, escapes?), do: skip_quoted(rest, escapes?)
-  defp skip_quoted(<<?', rest::binary>>, _escapes?), do: {:ok, rest}
-  defp skip_quoted(<<_, rest::binary>>, escapes?), do: skip_quoted(rest, escapes?)
-  defp skip_quoted(<<>>, _escapes?), do: :error
-
-  # PostgreSQL block comments nest.
-  defp skip_comment(rest, 0), do: {:ok, rest}
-  defp skip_comment(<<"/*", rest::binary>>, depth), do: skip_comment(rest, depth + 1)
-  defp skip_comment(<<"*/", rest::binary>>, depth), do: skip_comment(rest, depth - 1)
-  defp skip_comment(<<_, rest::binary>>, depth), do: skip_comment(rest, depth)
-  defp skip_comment(<<>>, _depth), do: :error
-
-  defp skip_identifier(<<?", ?", rest::binary>>, acc), do: skip_identifier(rest, ["\"\"" | acc])
-  defp skip_identifier(<<?", rest::binary>>, acc), do: {:ok, Enum.reverse(["\"" | acc]), rest}
-  defp skip_identifier(<<c, rest::binary>>, acc), do: skip_identifier(rest, [<<c>> | acc])
-  defp skip_identifier(<<>>, _acc), do: :error
-
-  @doc "A short stable id of a normalised statement."
-  def fingerprint(sql) do
-    sql
-    |> normalize_sql()
-    |> then(&:crypto.hash(:sha256, &1))
-    |> binary_part(0, 8)
-    |> Base.encode16(case: :lower)
-  end
-
-  defp span_text(:sql, raw),
-    do: raw |> normalize_sql() |> Scrubber.message() |> Scrubber.cut(@max_span_name)
-
-  defp span_text(_kind, raw), do: raw |> Scrubber.message() |> Scrubber.cut(@max_span_name)
 
   ## The section
 
@@ -675,8 +687,11 @@ defmodule UpstatePhoenix.Performance do
   defp samples(sampling, fresh) do
     buckets = %{endpoint: Actions.bucket_totals(), job: JobRuns.bucket_totals()}
 
+    current = epoch()
+
     for {{:s, kind, minute, name}, total_us, payload} <- :ets.tab2list(@table),
         fresh.(minute),
+        Map.get(payload, :epoch, current) == current,
         qualifies?(sampling, minute, total_us, get_in(buckets, [kind, name])) do
       {kind, minute, name, total_us, payload}
     end
@@ -726,8 +741,12 @@ defmodule UpstatePhoenix.Performance do
   defp apply_hour_cap(candidates, _sampling), do: candidates
 
   defp sample_wire(kind, minute, name, total_us, payload) do
-    spans = payload.spans |> Enum.sort_by(fn {dur, start, _, _} -> {start, -dur} end)
-    spans = Enum.map(spans, fn {dur, start, k, raw} -> {dur, start, k, span_text(k, raw)} end)
+    spans = payload.spans |> Enum.sort_by(fn {dur, start, _, _, _} -> {start, -dur} end)
+
+    spans =
+      Enum.map(spans, fn {dur, start, k, raw, dialect} ->
+        {dur, start, k, span_text(k, raw, dialect)}
+      end)
 
     wire = %{
       "kind" => Atom.to_string(kind),
@@ -783,9 +802,12 @@ defmodule UpstatePhoenix.Performance do
   end
 
   defp hints(fresh) do
-    for {{:h, kind, minute, name, fingerprint}, repeats, binds, us, query} <-
+    current = epoch()
+
+    for {{:h, kind, minute, name, fingerprint}, repeats, binds, us, {_, _, hint_epoch} = query} <-
           :ets.tab2list(@table),
-        fresh.(minute) do
+        fresh.(minute),
+        hint_epoch == current do
       %{
         minute: minute,
         total_us: us,
@@ -805,8 +827,11 @@ defmodule UpstatePhoenix.Performance do
     |> Enum.take(@max_wire_hints)
   end
 
-  defp hint_query(raw),
-    do: raw |> normalize_sql() |> Scrubber.message() |> Scrubber.cut(@max_hint_query)
+  defp hint_query({raw, repo, _epoch}), do: hint_query(raw, SqlText.dialect_of(repo))
+
+  @doc false
+  def hint_query(raw, dialect),
+    do: raw |> SqlText.text(dialect) |> Scrubber.cut(@max_hint_query)
 
   # At most 48 KiB: samples go first (shortest first), then hints, then the smallest rollups.
   defp fit(section) do

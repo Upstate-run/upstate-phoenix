@@ -1,3 +1,7 @@
+# 0.10.1
+
+- Tightened how query text is reduced to its shape: when a statement can't be reduced safely, its sample shows no query text. Outbound HTTP calls to an IP address show `[ip]`. Apps that force error reporting on can now use performance detail.
+
 # 0.10.0
 
 - Add performance detail for Signals: where a request's or job's time went, slow-request samples and N+1 hints. It is off until Upstate asks for it. Choose its sampling level for the environment under Settings, Monitoring; within about five minutes the app starts sending it with the error-report batches. It needs Error reporting on for the environment, because the batch is rejected while it is off. Upgrading alone changes nothing, and an app that does not ask Upstate (`errors: true`, `errors: false`, no token) sends nothing.
