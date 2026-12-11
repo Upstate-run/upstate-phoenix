@@ -299,7 +299,9 @@ defmodule UpstatePhoenix.Actions do
               clean_name(name),
               ms,
               response_status(metadata),
-              error? or frame.error?
+              error? or frame.error?,
+              System.os_time(:second),
+              UpstatePhoenix.Trace.request_id_of(Map.get(metadata, :conn))
             ) == :sampled
 
           UpstatePhoenix.Trace.finish_request(

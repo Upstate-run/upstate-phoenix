@@ -777,6 +777,15 @@ defmodule UpstatePhoenix.TraceTest do
       assert Trace.job_request_id(job) == id
     end
 
+    test "a forced job whose metadata selected no trace uses its own id, not the inherited one" do
+      put_config(config(0.0))
+      meta = %{"upstate_trace" => %{"request_id" => "inherited-1"}}
+      job = %Oban.Job{id: 11, worker: inspect(ForcedWorker), meta: meta}
+      Trace.begin_job(job)
+      assert Trace.traced?()
+      assert Trace.job_request_id(job) == Trace.request_id()
+    end
+
     test "an inline forced worker's error uses the enclosing request's id" do
       put_config(config(0.0))
       begin("req-7f3a9c1e")

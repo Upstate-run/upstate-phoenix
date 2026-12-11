@@ -184,6 +184,43 @@ defmodule UpstatePhoenix.PerformanceTest do
   end
 
   describe "samples" do
+    test "a dispatched request's sample carries the request ID from its conn" do
+      level(true, :all)
+
+      meta = %{
+        plug: Controller,
+        plug_opts: :index,
+        conn: Plug.Test.conn(:get, "/") |> Plug.Conn.put_req_header("x-request-id", "req-conn-1")
+      }
+
+      Actions.handle_dispatch([:phoenix, :router_dispatch, :start], %{}, meta, nil)
+
+      Actions.handle_dispatch(
+        [:phoenix, :router_dispatch, :stop],
+        %{duration: us(50_000)},
+        meta,
+        nil
+      )
+
+      {%{"samples" => [sample]}, _} = section(now())
+      assert sample["request_id"] == "req-conn-1"
+    end
+
+    test "a sample carries the request ID of the request that produced it" do
+      level(true, :all)
+      now = System.os_time(:second)
+
+      frame = %{db_us: 0, perf: Performance.new_frame()}
+      Performance.finish(frame, :endpoint, "With#id", 50.0, 200, false, now, "req-1.a:b")
+      frame = %{db_us: 0, perf: Performance.new_frame()}
+      Performance.finish(frame, :endpoint, "Without#id", 50.0, 200, false, now)
+
+      {%{"samples" => samples}, _} = Performance.section(nil, now + 120)
+      by_name = Map.new(samples, &{&1["name"], &1})
+      assert by_name["With#id"]["request_id"] == "req-1.a:b"
+      refute Map.has_key?(by_name["Without#id"], "request_id")
+    end
+
     test "keeps the slowest request of a window as a span tree with at most 8 spans" do
       level(true, :all)
 

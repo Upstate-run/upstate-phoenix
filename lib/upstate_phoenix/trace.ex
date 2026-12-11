@@ -738,12 +738,21 @@ defmodule UpstatePhoenix.Trace do
 
   @doc false
   # The request id a job carries (for linking its error), when it has a usable one.
-  def job_request_id(%{meta: %{"upstate_trace" => %{"request_id" => id}}}), do: valid_id(id)
-
+  # The active trace context's ID wins (a forced job trace uses its own ID, whatever inherited
+  # metadata says), then the inherited metadata, then a forced job's own ID.
   def job_request_id(job) do
     case Process.get(@key) do
-      %{traced: true, rid: rid} -> rid
-      _ -> Process.get(@job_rid) || if(worker_forced(job), do: forced_job_id(job))
+      %{traced: true, rid: rid} ->
+        rid
+
+      _ ->
+        case job do
+          %{meta: %{"upstate_trace" => %{"request_id" => id}}} ->
+            valid_id(id)
+
+          _ ->
+            Process.get(@job_rid) || if(worker_forced(job), do: forced_job_id(job))
+        end
     end
   end
 

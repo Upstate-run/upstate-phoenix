@@ -1,3 +1,7 @@
+# 0.11.1
+
+- Slow-request samples carry the request ID, so Upstate can open the full request from a sample.
+
 # 0.11.0
 
 - Follow a request across your apps, jobs, queries and outbound calls by its request ID, once Upstate turns it on for the project. See `UpstatePhoenix.Trace`.

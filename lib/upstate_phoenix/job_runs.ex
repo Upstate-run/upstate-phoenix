@@ -248,8 +248,16 @@ defmodule UpstatePhoenix.JobRuns do
           false
 
         frame ->
-          UpstatePhoenix.Performance.finish(frame, :job, sanitize_name(name), ms, nil, error?) ==
-            :sampled
+          UpstatePhoenix.Performance.finish(
+            frame,
+            :job,
+            sanitize_name(name),
+            ms,
+            nil,
+            error?,
+            System.os_time(:second),
+            UpstatePhoenix.Trace.job_request_id(job)
+          ) == :sampled
       end
 
     UpstatePhoenix.Trace.finish_job(job, duration, error?, sampled?, metadata)

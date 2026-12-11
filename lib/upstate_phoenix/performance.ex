@@ -373,9 +373,27 @@ defmodule UpstatePhoenix.Performance do
   Returns `:sampled` when the request or job became the slow sample of its minute, else `:ok`.
   Never raises.
   """
-  def finish(frame, kind, name, duration_ms, status, error?, now \\ System.os_time(:second))
+  def finish(
+        frame,
+        kind,
+        name,
+        duration_ms,
+        status,
+        error?,
+        now \\ System.os_time(:second),
+        request_id \\ nil
+      )
 
-  def finish(%{perf: %{} = perf} = frame, kind, name, duration_ms, status, error?, now) do
+  def finish(
+        %{perf: %{} = perf} = frame,
+        kind,
+        name,
+        duration_ms,
+        status,
+        error?,
+        now,
+        request_id
+      ) do
     if :ets.whereis(@table) != :undefined and is_binary(name) do
       minute = div(now, 60)
       total_us = round(duration_ms * 1000)
@@ -410,7 +428,7 @@ defmodule UpstatePhoenix.Performance do
       end
 
       if perf.sampling? and not crossed? do
-        kept? = record_sample(perf, kind, minute, name, total_us, status, now)
+        kept? = record_sample(perf, kind, minute, name, total_us, status, now, request_id)
         record_hints(perf, kind, minute, name)
         if kept?, do: :sampled, else: :ok
       else
@@ -423,7 +441,7 @@ defmodule UpstatePhoenix.Performance do
     _ -> :ok
   end
 
-  def finish(_frame, _kind, _name, _duration_ms, _status, _error?, _now), do: :ok
+  def finish(_frame, _kind, _name, _duration_ms, _status, _error?, _now, _request_id), do: :ok
 
   @doc false
   # Changes whenever collected detail is thrown away, so a frame that began before cannot add
@@ -494,7 +512,7 @@ defmodule UpstatePhoenix.Performance do
 
   # Keeps the slowest request of the window. The raw statements stay in memory only; they are
   # normalised when the section is built.
-  defp record_sample(perf, kind, minute, name, total_us, status, at) do
+  defp record_sample(perf, kind, minute, name, total_us, status, at, request_id) do
     key = {:s, kind, minute, name}
 
     keep? =
@@ -509,7 +527,8 @@ defmodule UpstatePhoenix.Performance do
         spans: perf.spans,
         span_n: perf.span_n,
         at: at,
-        status: status
+        status: status,
+        request_id: request_id
       }
 
       :ets.insert(@table, {key, total_us, payload})
@@ -779,6 +798,12 @@ defmodule UpstatePhoenix.Performance do
       "spans_dropped" => max(payload.span_n - length(spans), 0),
       "spans" => depths(spans)
     }
+
+    wire =
+      case Map.get(payload, :request_id) do
+        id when is_binary(id) -> Map.put(wire, "request_id", id)
+        _ -> wire
+      end
 
     %{minute: minute, wire: fit_sample(wire)}
   end
