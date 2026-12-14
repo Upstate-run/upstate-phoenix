@@ -18,6 +18,11 @@ defmodule UpstatePhoenix.Trace do
 
   Code can only add traces: a request traced upstream stays traced.
 
+  ## Queues and inbox tables
+
+  Oban jobs carry the request on their own. For other handoffs, store `context/0` with the
+  work and wrap the code that picks it up in `continue/3`.
+
   ## Calling your other services
 
   Add the request to calls to your own services with `UpstatePhoenix.Trace.Http`. Only hosts
@@ -93,9 +98,23 @@ defmodule UpstatePhoenix.Trace do
   """
   @spec meta() :: map()
   def meta do
+    case context() do
+      ctx when map_size(ctx) > 0 -> %{"upstate_trace" => ctx}
+      _ -> %{}
+    end
+  end
+
+  @doc """
+  The current traced request as a small map with string keys (`"request_id"`, `"traceparent"`,
+  `"tracestate"`), safe to store as JSON next to work handed off outside HTTP and Oban: an inbox table
+  row, a custom queue message. Empty (`%{}`) when the request
+  is not traced. Pass it to `continue/3` where the work is picked up.
+  """
+  @spec context() :: map()
+  def context do
     case Process.get(@key) do
       %{traced: true} = ctx ->
-        if current?(ctx), do: do_meta(ctx), else: %{}
+        if current?(ctx), do: do_context(ctx), else: %{}
 
       _ ->
         %{}
@@ -104,25 +123,140 @@ defmodule UpstatePhoenix.Trace do
     _ -> %{}
   end
 
-  defp do_meta(ctx) do
-    case ctx do
-      %{traced: true} ->
-        {headers, ctx} = propagation(ctx, ctx.span)
-        Process.put(@key, ctx)
+  defp do_context(ctx) do
+    {headers, ctx} = propagation(ctx, ctx.span)
+    Process.put(@key, ctx)
 
-        %{
-          "upstate_trace" => %{
-            "request_id" => ctx.rid,
-            "traceparent" => header(headers, "traceparent"),
-            "tracestate" => header(headers, "tracestate")
-          }
-        }
-
-      _ ->
-        %{}
-    end
+    %{
+      "request_id" => ctx.rid,
+      "traceparent" => header(headers, "traceparent"),
+      "tracestate" => header(headers, "tracestate")
+    }
   rescue
     _ -> %{}
+  end
+
+  @doc """
+  Runs `fun` as a traced `job` step called `name`, continuing a request stored with
+  `context/0`, and returns what `fun` returns. The context may be the bare map or the
+  `%{"upstate_trace" => context}` wrapper (string or atom keys). Queries, outbound calls and
+  jobs enqueued inside `fun` join the original request.
+
+  When the context is missing, invalid or not signed for that request, or tracing is off, `fun`
+  just runs. The trace of the surrounding request or job is restored afterwards, also when
+  `fun` raises (the error still propagates).
+  """
+  @spec continue(map() | nil, String.t(), (-> result)) :: result when result: var
+  # `continue/2` names the step "ContinuedTrace".
+  def continue(context, name \\ "ContinuedTrace", fun) when is_function(fun, 0) do
+    case safe_begin_continue(context) do
+      nil -> fun.()
+      {ctx, previous} -> run_continued(ctx, previous, name, fun)
+    end
+  end
+
+  defp run_continued(ctx, {prev_ctx, prev_rid}, name, fun) do
+    Process.put(@key, ctx)
+    remember_job_rid(ctx)
+    started = System.monotonic_time()
+
+    try do
+      result = fun.()
+      finish_continued(name, started, false, nil)
+      result
+    catch
+      kind, reason ->
+        stack = __STACKTRACE__
+        finish_continued(name, started, true, safe_class(kind, reason))
+        :erlang.raise(kind, reason, stack)
+    after
+      restore(@key, prev_ctx)
+      restore(@job_rid, prev_rid)
+    end
+  end
+
+  defp restore(key, nil), do: Process.delete(key)
+  defp restore(key, value), do: Process.put(key, value)
+
+  defp safe_class(kind, reason) do
+    class_of(kind, reason)
+  rescue
+    _ -> nil
+  end
+
+  defp finish_continued(name, started, error?, class) do
+    case Process.get(@key) do
+      %{traced: true} = ctx ->
+        ms = native_ms(System.monotonic_time() - started)
+
+        emit_full(
+          ctx,
+          "job",
+          name |> JobRuns.sanitize_name() |> name_or("job"),
+          ms,
+          error?,
+          class
+        )
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  # Returns `{traced_ctx, previous}` for a context that verifies, else nil. Never raises.
+  defp safe_begin_continue(context) do
+    with %{"request_id" => rid, "traceparent" => tp, "tracestate" => ts}
+         when is_binary(rid) and is_binary(tp) and is_binary(ts) <- normalize_context(context),
+         rid when is_binary(rid) <- valid_id(rid),
+         cfg when not is_nil(cfg) <- settings(),
+         {:ok, parent, others} <- verify_decision([tp], [ts], rid, cfg) do
+      previous = {Process.get(@key), Process.get(@job_rid)}
+
+      ctx = %{
+        kind: :job,
+        traced: false,
+        rid: rid,
+        cfg: cfg,
+        t0: System.monotonic_time(:microsecond),
+        at: System.os_time(:millisecond),
+        gen: generation(),
+        steps: [],
+        kept: 0,
+        seen: 0,
+        min_score: 0,
+        parent: nil,
+        others: others,
+        sig: nil
+      }
+
+      {trace!(ctx, :inherited, parent), previous}
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp normalize_context(%{} = map) do
+    map = stringify(map)
+
+    case map do
+      %{"upstate_trace" => %{} = inner} -> stringify(inner)
+      _ -> map
+    end
+  end
+
+  defp normalize_context(_), do: nil
+
+  defp stringify(map) do
+    Map.new(map, fn
+      {k, v} when is_atom(k) -> {Atom.to_string(k), v}
+      pair -> pair
+    end)
   end
 
   @doc """

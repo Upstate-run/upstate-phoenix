@@ -713,6 +713,203 @@ defmodule UpstatePhoenix.TraceTest do
     end
   end
 
+  describe "queues and inbox tables" do
+    setup do
+      put_config(config(1.0))
+      :ok
+    end
+
+    defp stored_context do
+      begin("req-inbox")
+      assert Trace.force()
+      ctx = Trace.context()
+      Process.delete(:upstate_trace_ctx)
+      Steps.clear()
+      # what a JSON column hands back
+      Jason.decode!(Jason.encode!(ctx))
+    end
+
+    test "context is empty when nothing is traced and meta wraps it" do
+      assert Trace.context() == %{}
+      assert Trace.meta() == %{}
+      put_config(config(0.0))
+      begin("req-7f3a9c1e")
+      assert Trace.context() == %{}
+      assert Trace.force()
+      ctx = Trace.context()
+      assert Map.keys(ctx) |> Enum.sort() == ["request_id", "traceparent", "tracestate"]
+      assert Trace.meta() == %{"upstate_trace" => ctx}
+      refute inspect(ctx) =~ @secret
+    end
+
+    test "round trip keeps the request id and parents the step on the stored span" do
+      begin("req-inbox")
+      assert Trace.force()
+      ctx = Trace.context()
+      "00-" <> rest = ctx["traceparent"]
+      stored_span = rest |> String.split("-") |> Enum.at(1)
+      Process.delete(:upstate_trace_ctx)
+      Steps.clear()
+
+      result =
+        Trace.continue(ctx, "IngressDispatch", fn ->
+          assert Trace.traced?()
+          assert Trace.request_id() == "req-inbox"
+          query("SELECT 1", 2.0)
+          :done
+        end)
+
+      assert result == :done
+      refute Trace.traced?()
+      [root, child] = Steps.take() |> Enum.sort_by(&(&1["kind"] != "job"))
+      assert root["kind"] == "job"
+      assert root["name"] == "IngressDispatch"
+      assert root["request_id"] == "req-inbox"
+      assert root["parent_span_id"] == stored_span
+      assert root["journey"] == "full"
+      assert child["kind"] == "query"
+      assert child["parent_span_id"] == root["span_id"]
+      assert child["request_id"] == "req-inbox"
+    end
+
+    test "accepts the wrapper and atom keys" do
+      ctx = stored_context()
+      atoms = Map.new(ctx, fn {k, v} -> {String.to_atom(k), v} end)
+
+      for given <- [%{"upstate_trace" => ctx}, atoms, %{upstate_trace: atoms}] do
+        assert Trace.continue(given, "Work", fn -> Trace.traced?() end)
+        assert [%{"kind" => "job", "request_id" => "req-inbox"}] = Steps.take()
+      end
+    end
+
+    test "missing, empty, garbage and forged contexts run the block with no step" do
+      ctx = stored_context()
+
+      forged = %{ctx | "tracestate" => "upstate=k1.#{String.duplicate("0", 64)}"}
+      other_rid = %{ctx | "request_id" => "req-other"}
+      wrong_kid = %{ctx | "tracestate" => String.replace(ctx["tracestate"], "k1.", "zz.")}
+
+      for bad <- [nil, %{}, "x", 42, %{"request_id" => 1}, forged, other_rid, wrong_kid] do
+        assert Trace.continue(bad, "Work", fn -> {Trace.traced?(), :ran} end) == {false, :ran}
+      end
+
+      assert Steps.take() == []
+    end
+
+    test "tracing off runs the block with no step" do
+      ctx = stored_context()
+      put_config(:off)
+      assert Trace.continue(ctx, "Work", fn -> Trace.traced?() end) == false
+      assert Steps.take() == []
+    end
+
+    test "a previous key verifies" do
+      ctx = stored_context()
+
+      put_config(
+        config(1.0, %{
+          current: {"k2", "other-secret-0123456789"},
+          keys: %{"k1" => @secret, "k2" => "other-secret-0123456789"}
+        })
+      )
+
+      assert Trace.continue(ctx, "Work", fn -> Trace.traced?() end)
+    end
+
+    test "nesting restores the enclosing context, also inside a request" do
+      ctx = stored_context()
+      begin("req-outer")
+      assert Trace.force()
+
+      Trace.continue(ctx, "Inner", fn ->
+        assert Trace.request_id() == "req-inbox"
+      end)
+
+      assert Trace.request_id() == "req-outer"
+      assert Trace.traced?()
+      [inner] = Steps.take()
+      assert inner["request_id"] == "req-inbox"
+      assert [%{"request_id" => "req-outer"} | _] = finish()
+    end
+
+    test "nesting inside an untraced request restores it" do
+      ctx = stored_context()
+      put_config(config(0.0))
+      begin("req-7f3a9c1e")
+      refute Trace.traced?()
+      Trace.continue(ctx, "Inner", fn -> assert Trace.traced?() end)
+      refute Trace.traced?()
+      assert %{rid: "req-7f3a9c1e"} = Process.get(:upstate_trace_ctx)
+    end
+
+    test "continue inside continue restores each level" do
+      ctx = stored_context()
+
+      Trace.continue(ctx, "A", fn ->
+        outer_span = Process.get(:upstate_trace_ctx).span
+        Trace.continue(Trace.context(), "B", fn -> assert Trace.traced?() end)
+        assert Process.get(:upstate_trace_ctx).span == outer_span
+      end)
+
+      assert [_, _] = Steps.take()
+    end
+
+    test "exceptions propagate, the context is restored and the step is an error" do
+      ctx = stored_context()
+      begin("req-outer")
+      assert Trace.force()
+
+      assert_raise RuntimeError, "boom", fn ->
+        Trace.continue(ctx, "Work", fn -> raise "boom" end)
+      end
+
+      assert catch_throw(Trace.continue(ctx, "Work", fn -> throw(:oops) end)) == :oops
+      assert Trace.request_id() == "req-outer"
+      assert [%{"error" => true}, %{"error" => true}] = Steps.take()
+    end
+
+    test "a job enqueued inside the block inherits the continued request" do
+      ctx = stored_context()
+
+      meta =
+        Trace.continue(ctx, "Work", fn -> PlainWorker.new(%{}).changes.meta end)
+
+      assert %{"upstate_trace" => %{"request_id" => "req-inbox"}} = meta
+    end
+
+    test "never forces a trace by itself" do
+      put_config(config(0.0))
+      assert Trace.continue(%{}, "Work", fn -> Trace.traced?() end) == false
+      assert Steps.take() == []
+    end
+
+    test "the cross-language fixture" do
+      secret = "0123456789abcdef0123456789abcdef"
+      rid = "req-suc305-fixture"
+      span = "00f067aa0ba902b7"
+      put_config(config(1.0, %{current: {"k1", secret}, keys: %{"k1" => secret}}))
+
+      ctx = %{
+        "request_id" => rid,
+        "traceparent" => "00-#{Trace.trace_id(rid)}-#{span}-01",
+        "tracestate" => "upstate=k1.#{Trace.signature(secret, rid)}"
+      }
+
+      assert ctx["traceparent"] == "00-6379ffceceea039076a62910aa39e816-00f067aa0ba902b7-01"
+
+      assert ctx["tracestate"] ==
+               "upstate=k1.3e38ad9e3da8e162f376799ebd9dc4914b882e1b0167da5d76bb150141fda348"
+
+      assert Trace.continue(ctx, "Fixture", fn -> Trace.request_id() end) == rid
+      [step] = Steps.take()
+      assert step["parent_span_id"] == span
+      assert step["trace_id"] == Trace.trace_id(rid)
+
+      assert Trace.continue(ctx, fn -> Trace.traced?() end)
+      assert [%{"name" => "ContinuedTrace"}] = Steps.take()
+    end
+  end
+
   describe "round two" do
     setup do
       put_config(config(1.0))

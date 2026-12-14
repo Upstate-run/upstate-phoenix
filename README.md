@@ -119,6 +119,22 @@ Samples and hints are computed in your app. The slowest request of each minute i
 
 Signals projects can follow one request across apps, jobs, queries and calls to your own services by its request ID. It starts when Upstate turns it on; add `Plug.RequestId` to the endpoint, and see `UpstatePhoenix.Trace` for forcing a trace from code, Oban workers and calls to your other services.
 
+## Queues and inbox tables
+
+Oban jobs and calls to your own services already stay in the same request. If you hand work off another way, such as a row in an inbox table or a message on your own queue, store the request with the work and pick it up where the work is processed. Without it, the processing shows up as a separate trace.
+
+```elixir
+# Where the work is written (inside a traced request)
+Repo.insert!(%Dispatch{payload: payload, trace: UpstatePhoenix.Trace.context()})
+
+# Where the work is processed
+UpstatePhoenix.Trace.continue(dispatch.trace, "ProcessDispatch", fn ->
+  process(dispatch)
+end)
+```
+
+`context/0` returns a small map you can keep in a JSON column; it is empty when the request is not traced. `continue/3` returns whatever your function returns, and runs it as before when there is nothing to continue. The step counts as one trace step like any other, and queries, calls and jobs inside it join the original request.
+
 ## Kamal secrets
 
 1. In Upstate, open the environment page and generate a health token. It is shown once.
