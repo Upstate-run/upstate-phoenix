@@ -1,3 +1,7 @@
+# 0.12.4
+
+- Minor fix to query text in traces.
+
 # 0.12.3
 
 - Database query text now shows in traces for more apps.

@@ -191,7 +191,7 @@ defmodule UpstatePhoenix.SqlText do
   # what remains still goes through the literal scan and the output gate. The body cannot
   # contain `/*`, so a match cannot begin inside an earlier string literal and still end the
   # statement.
-  @comment_body ~S"(?:[^'\x22\\/*]|'[^'\x22\\/*]*'(?!'))*+"
+  @comment_body ~S"(?:[^'\x22\\/*]*+|\s*[A-Za-z0-9_.~%-]+='[^'\x22\\/*]*'(?:\s*,\s*[A-Za-z0-9_.~%-]+='[^'\x22\\/*]*')*+\s*)"
 
   defp build(:leading_comment), do: Regex.compile!(~S"\A\s*/\*" <> @comment_body <> ~S"\*/\s*")
 

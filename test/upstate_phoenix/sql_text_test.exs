@@ -220,7 +220,7 @@ defmodule UpstatePhoenix.SqlTextTest do
     end
 
     test "tag comments with unsafe values stay withheld" do
-      for v <- ["a*/b", "a\\b", ~S|a"b|, "a/b", "a''b"] do
+      for v <- ["a*/b", "a\\b", ~S|a"b|, "a/b", "a''b", "a'b'c", "a' 'b"] do
         sql = "SELECT * FROM t WHERE id = 1 /*application='#{v}'*/"
         assert SqlText.text(sql, :postgres) == @withheld, sql
       end
