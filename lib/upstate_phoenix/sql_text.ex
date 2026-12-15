@@ -185,8 +185,19 @@ defmodule UpstatePhoenix.SqlText do
   defp build(:placeholder_list), do: Regex.compile!(~S"\?(?:\s*,\s*\?)+")
   defp build(:whitespace), do: Regex.compile!(~S"\s+")
 
-  defp build(:leading_comment), do: Regex.compile!(~S"\A\s*/\*[^'\x22\\/*]*\*/\s*")
-  defp build(:trailing_block_comment), do: Regex.compile!(~S"\s*/\*[^'\x22\\/*]*\*/\s*;?\s*\z")
+  # The comment body is plain text or single-quoted values of plain text (sqlcommenter format,
+  # such as `/*application='App',action='create'*/`). A value holding a quote, backslash, slash
+  # or star does not match, so the statement is still withheld. Stripping only removes text, and
+  # what remains still goes through the literal scan and the output gate. The body cannot
+  # contain `/*`, so a match cannot begin inside an earlier string literal and still end the
+  # statement.
+  @comment_body ~S"(?:[^'\x22\\/*]|'[^'\x22\\/*]*'(?!'))*+"
+
+  defp build(:leading_comment), do: Regex.compile!(~S"\A\s*/\*" <> @comment_body <> ~S"\*/\s*")
+
+  defp build(:trailing_block_comment),
+    do: Regex.compile!(~S"\s*/\*" <> @comment_body <> ~S"\*/\s*;?\s*\z")
+
   defp build(:trailing_line_comment), do: Regex.compile!(~S"\s*--[ \t][^\r\n'\x22\\]*\z")
 
   defp build(:digit_outside_name), do: Regex.compile!(~S"(?<![A-Za-z0-9_])\d")

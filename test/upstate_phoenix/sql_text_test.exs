@@ -205,6 +205,41 @@ defmodule UpstatePhoenix.SqlTextTest do
                "SELECT * FROM t WHERE a = ?"
     end
 
+    test "sqlcommenter-style tag comments are removed" do
+      base = ~S|SELECT "accounts".* FROM "accounts" LIMIT ?|
+
+      for sql <- [
+            ~S|SELECT "accounts".* FROM "accounts" LIMIT 1 /*application='Shop'*/|,
+            ~S|SELECT "accounts".* FROM "accounts" LIMIT 1 /*application='Shop',controller='hooks',action='create'*/|,
+            ~S|/*action='x',job='Y'*/ SELECT "accounts".* FROM "accounts" LIMIT 1|,
+            ~S|SELECT "accounts".* FROM "accounts" LIMIT 1 /*application='Shop'*/;|,
+            ~S|SELECT "accounts".* FROM "accounts" LIMIT 1 /*application:Shop*/|
+          ] do
+        assert SqlText.text(sql, :postgres) == base, sql
+      end
+    end
+
+    test "tag comments with unsafe values stay withheld" do
+      for v <- ["a*/b", "a\\b", ~S|a"b|, "a/b", "a''b"] do
+        sql = "SELECT * FROM t WHERE id = 1 /*application='#{v}'*/"
+        assert SqlText.text(sql, :postgres) == @withheld, sql
+      end
+    end
+
+    test "a string literal holding a fake comment does not leak" do
+      for sql <- [
+            "SELECT '/*a=''b''*/'",
+            "SELECT '/*a=''sEcReT''*/'",
+            "SELECT 'sEcReT' /*a='b'*/ , '/*x='"
+          ] do
+        out = SqlText.text(sql, :postgres)
+        refute out =~ "sEcReT"
+        refute out =~ "''b''"
+      end
+
+      assert SqlText.text("SELECT '/*a=''b''*/'", :postgres) in ["SELECT ?", @withheld]
+    end
+
     test "the output gate rejects text that is not allowlisted" do
       refute SqlText.safe_output?("SELECT 12 FROM t")
       refute SqlText.safe_output?("SELECT 'a'")
