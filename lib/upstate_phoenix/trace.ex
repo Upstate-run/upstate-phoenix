@@ -38,6 +38,7 @@ defmodule UpstatePhoenix.Trace do
   import Bitwise
 
   @key :upstate_trace_ctx
+  @generated_rid :upstate_trace_generated_rid
   @nested :upstate_trace_nested
   @job_rid :upstate_trace_job_rid
   @max_steps 50
@@ -454,12 +455,15 @@ defmodule UpstatePhoenix.Trace do
   @doc false
   # Called when a router dispatch starts (a new request in this process).
   def begin_request(%{conn: %Plug.Conn{} = conn}) do
+    # A new request never inherits the previous request's generated id, even with tracing off.
+    Process.delete(@generated_rid)
+
     case settings() do
       nil ->
         Process.delete(@key)
 
       cfg ->
-        rid = request_id_of(conn)
+        rid = request_id_of(conn) || generated_id(conn)
 
         if rid do
           decide(:request, cfg, rid, conn, false)
@@ -473,7 +477,11 @@ defmodule UpstatePhoenix.Trace do
     _ -> Process.delete(@key) && :ok
   end
 
-  def begin_request(_metadata), do: (Process.delete(@key) && :ok) || :ok
+  def begin_request(_metadata) do
+    Process.delete(@generated_rid)
+    Process.delete(@key)
+    :ok
+  end
 
   @doc false
   # Called when an Oban job starts.
@@ -667,12 +675,32 @@ defmodule UpstatePhoenix.Trace do
       _ ->
         case Plug.Conn.get_resp_header(conn, "x-request-id") do
           [id | _] -> valid_id(id)
-          _ -> valid_id(logger_request_id())
+          _ -> valid_id(logger_request_id()) || Process.get(@generated_rid)
         end
     end
   end
 
-  def request_id_of(_conn), do: valid_id(logger_request_id())
+  def request_id_of(_conn), do: valid_id(logger_request_id()) || Process.get(@generated_rid)
+
+  # An app with no request id anywhere (no Plug.RequestId, or one on a custom header) still
+  # gets traced: the id then lives only in the trace context. A header that is present but
+  # unusable is never replaced.
+  defp generated_id(%Plug.Conn{} = conn) do
+    if absent_id?(conn) do
+      id = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+      # Kept for the request's lifetime (reset by the next begin_request) so slow-request
+      # samples and exception reports, which can run after the trace context is cleared,
+      # carry the same id.
+      Process.put(@generated_rid, id)
+      id
+    end
+  end
+
+  defp absent_id?(conn) do
+    Plug.Conn.get_req_header(conn, "x-request-id") == [] and
+      Plug.Conn.get_resp_header(conn, "x-request-id") == [] and
+      logger_request_id() == nil
+  end
 
   defp logger_request_id, do: Keyword.get(Logger.metadata(), :request_id)
 

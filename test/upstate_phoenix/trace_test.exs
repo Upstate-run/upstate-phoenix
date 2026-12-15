@@ -933,6 +933,26 @@ defmodule UpstatePhoenix.TraceTest do
       assert Trace.request_id_of(none) == hd(get_resp_header(none, "x-request-id"))
     end
 
+    test "a request with no id anywhere is traced under a generated one" do
+      Logger.metadata(request_id: nil)
+      Trace.begin_request(%{conn: conn(:get, "/")})
+      assert Trace.traced?()
+      assert Trace.request_id() =~ ~r/\A[A-Za-z0-9_-]{20,}\z/
+      assert Trace.context() != %{}
+    end
+
+    test "a custom Plug.RequestId header is traced" do
+      Logger.metadata(request_id: nil)
+
+      opts =
+        Plug.RequestId.init(http_header: "ch-request-id", logger_metadata_key: :ch_request_id)
+
+      conn = Plug.RequestId.call(conn(:get, "/"), opts)
+      Trace.begin_request(%{conn: conn})
+      assert Trace.traced?()
+      assert Trace.context() != %{}
+    end
+
     test "a context from before a discard signs nothing" do
       begin("req-1")
       assert Trace.headers_for("billing.internal") != []

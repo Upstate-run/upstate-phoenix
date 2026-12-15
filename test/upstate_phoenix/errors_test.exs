@@ -130,6 +130,56 @@ defmodule UpstatePhoenix.ErrorsTest do
       assert body["schema"] == 1
     end
 
+    test "a no-id request that raises reports the id its trace generated" do
+      :ets.insert(
+        :upstate_phoenix_settings,
+        {:trace,
+         %{rate: 1.0, current: {"k1", "s"}, keys: %{"k1" => "s"}, max_steps: 50, max_age: 3600}}
+      )
+
+      on_exit(fn -> :ets.insert(:upstate_phoenix_settings, {:trace, :off}) end)
+      Logger.metadata(request_id: nil)
+      conn = Plug.Test.conn(:get, "/a/1")
+      UpstatePhoenix.Trace.begin_request(%{conn: conn})
+      rid = UpstatePhoenix.Trace.request_id()
+      assert is_binary(rid)
+      UpstatePhoenix.Trace.finish_request(%{name: "A#show"}, 1_000, true, false)
+
+      {exception, stack} = raised(fn -> raise "boom" end)
+
+      :telemetry.execute([:phoenix, :router_dispatch, :exception], %{}, %{
+        kind: :error,
+        reason: exception,
+        stacktrace: stack,
+        route: "/a/:id",
+        conn: conn
+      })
+
+      assert [item] = wait_flush()["errors"]
+      assert item["context"]["request_id"] == rid
+      assert Plug.Conn.get_req_header(conn, "x-request-id") == []
+    end
+
+    test "a later no-id request with tracing off does not reuse the earlier generated id" do
+      :ets.insert(
+        :upstate_phoenix_settings,
+        {:trace,
+         %{rate: 1.0, current: {"k1", "s"}, keys: %{"k1" => "s"}, max_steps: 50, max_age: 3600}}
+      )
+
+      on_exit(fn -> :ets.insert(:upstate_phoenix_settings, {:trace, :off}) end)
+      Logger.metadata(request_id: nil)
+      first = Plug.Test.conn(:get, "/a/1")
+      UpstatePhoenix.Trace.begin_request(%{conn: first})
+      assert is_binary(UpstatePhoenix.Trace.request_id_of(first))
+      UpstatePhoenix.Trace.finish_request(%{name: "A#show"}, 1_000, true, false)
+
+      :ets.insert(:upstate_phoenix_settings, {:trace, :off})
+      second = Plug.Test.conn(:get, "/a/2")
+      UpstatePhoenix.Trace.begin_request(%{conn: second})
+      assert UpstatePhoenix.Trace.request_id_of(second) == nil
+    end
+
     test "an Oban exception reports the worker, never args or queue" do
       {exception, stack} = raised(fn -> raise "job failed token=abc" end)
       job = %{worker: "Elixir.MyApp.Workers.Mail", args: %{"password" => "x"}, queue: "mailers"}

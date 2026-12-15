@@ -1,3 +1,7 @@
+# 0.12.1
+
+- Requests are now traced even when your app does not set an `x-request-id` header.
+
 # 0.12.0
 
 - A request can now be followed across work you hand off outside HTTP and Oban, such as an inbox table or your own queue: store `UpstatePhoenix.Trace.context()` with the work and wrap the code that picks it up in `UpstatePhoenix.Trace.continue/3`.

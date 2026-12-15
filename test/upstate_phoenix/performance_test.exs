@@ -206,6 +206,33 @@ defmodule UpstatePhoenix.PerformanceTest do
       assert sample["request_id"] == "req-conn-1"
     end
 
+    test "a no-id request's sample carries the id its trace generated" do
+      level(true, :all)
+
+      :ets.insert(
+        @settings,
+        {:trace,
+         %{rate: 1.0, current: {"k1", "s"}, keys: %{"k1" => "s"}, max_steps: 50, max_age: 3600}}
+      )
+
+      on_exit(fn -> :ets.insert(@settings, {:trace, :off}) end)
+      Logger.metadata(request_id: nil)
+      meta = %{plug: Controller, plug_opts: :index, conn: Plug.Test.conn(:get, "/")}
+      Actions.handle_dispatch([:phoenix, :router_dispatch, :start], %{}, meta, nil)
+      rid = UpstatePhoenix.Trace.request_id()
+      assert is_binary(rid)
+
+      Actions.handle_dispatch(
+        [:phoenix, :router_dispatch, :stop],
+        %{duration: us(50_000)},
+        meta,
+        nil
+      )
+
+      {%{"samples" => [sample]}, _} = section(now())
+      assert sample["request_id"] == rid
+    end
+
     test "a sample carries the request ID of the request that produced it" do
       level(true, :all)
       now = System.os_time(:second)
