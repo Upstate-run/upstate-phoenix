@@ -15,6 +15,9 @@ defmodule UpstatePhoenix.Trace do
       and `force: true` makes every run of the worker traced.
     * `config :upstate_phoenix, trace_rate_floor: 0.05` keeps at least that share of requests,
       never fewer than Upstate asks for.
+    * `config :upstate_phoenix, trace_more_query_text: true` shows more query text in traces.
+      Upstate's project setting can turn it on too; either one is enough. Literal values are
+      still replaced.
 
   Code can only add traces: a request traced upstream stays traced.
 
@@ -313,7 +316,8 @@ defmodule UpstatePhoenix.Trace do
         current: {kid, secret},
         keys: Map.new([{kid, secret} | previous]),
         max_steps: block["max_steps"] |> int(@max_steps) |> min(@max_steps) |> max(1),
-        max_age: block["force_token_max_age"] |> int(3600) |> min(3600) |> max(1)
+        max_age: block["force_token_max_age"] |> int(3600) |> min(3600) |> max(1),
+        more_query_text: block["more_query_text"] == true
       }
     else
       :off
@@ -1007,10 +1011,16 @@ defmodule UpstatePhoenix.Trace do
   end
 
   defp child(ctx, {:query, off, dur_us, raw, repo, error?, class}) do
-    name =
+    {name, withheld, shown_more} =
       case raw do
-        :too_long -> "[statement too long]"
-        sql -> sql |> SqlText.text(SqlText.dialect_of(repo)) |> Scrubber.cut(@max_name)
+        :too_long ->
+          {"[statement too long]", nil, nil}
+
+        sql ->
+          {text, withheld, shown_more} =
+            SqlText.step_text(sql, SqlText.dialect_of(repo), query_rule(ctx))
+
+          {Scrubber.cut(text, @max_name), withheld, shown_more}
       end
 
     step(
@@ -1025,6 +1035,8 @@ defmodule UpstatePhoenix.Trace do
       class,
       "full"
     )
+    |> put("withheld", withheld)
+    |> put("shown_more", shown_more && Atom.to_string(shown_more))
   end
 
   defp child(ctx, {:http, off, dur_us, name, span, error?}) do
@@ -1043,6 +1055,15 @@ defmodule UpstatePhoenix.Trace do
   end
 
   defp child(_ctx, _entry), do: nil
+
+  # `nil`, `:app` or `:project`: which switch turned on the looser query rule.
+  defp query_rule(ctx) do
+    cond do
+      Application.get_env(:upstate_phoenix, :trace_more_query_text) == true -> :app
+      Map.get(ctx.cfg, :more_query_text) == true -> :project
+      true -> nil
+    end
+  end
 
   defp step(ctx, span, parent, kind, name, start_off, ms, error?, class, journey) do
     start_off = if kind in ["request", "job"], do: 0, else: start_off

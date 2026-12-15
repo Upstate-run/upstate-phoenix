@@ -1,3 +1,7 @@
+# 0.12.8
+
+- New option to show more query text in traces.
+
 # 0.12.6
 
 - Database query text now shows in traces for more queries.

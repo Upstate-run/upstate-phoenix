@@ -117,7 +117,7 @@ Samples and hints are computed in your app. The slowest request of each minute i
 
 ## Follow a request
 
-Signals projects can follow one request across apps, jobs, queries and calls to your own services by its request ID. It starts when Upstate turns it on; see `UpstatePhoenix.Trace` for forcing a trace from code, Oban workers and calls to your other services.
+Signals projects can follow one request across apps, jobs, queries and calls to your own services by its request ID. It starts when Upstate turns it on; see `UpstatePhoenix.Trace` for forcing a trace from code, Oban workers and calls to your other services. `config :upstate_phoenix, trace_more_query_text: true` shows more query text in traces. Turning this on shows more query text. Literal values are still replaced.
 
 ## Queues and inbox tables
 

@@ -283,9 +283,22 @@ defmodule UpstatePhoenix.SqlTextTest do
 
     test "any semicolon but a single trailing one withholds" do
       assert SqlText.text("SELECT 1; SET application_name = secretvalue", :postgres) == @withheld
-      assert SqlText.text("SELECT 'a;b'", :postgres) == @withheld
+      assert SqlText.text("SELECT 'a;b'; SET application_name = 'y'", :postgres) == @withheld
       refute SqlText.text("SELECT 1;", :postgres) == @withheld
       refute SqlText.text("SELECT 1 ;  ", :postgres) == @withheld
+    end
+
+    test "a semicolon inside a string or comment is not a second statement" do
+      for dialect <- [:postgres, :mysql, :sqlite] do
+        assert SqlText.text("SELECT * FROM posts WHERE body = 'a&nbsp;b; c'", dialect) ==
+                 "SELECT * FROM posts WHERE body = ?"
+
+        refute SqlText.text("SELECT * FROM t WHERE a = 'x;secret' AND b = 'y'", dialect) =~
+                 "secret"
+      end
+
+      assert SqlText.text("SELECT * FROM t WHERE a = 7 /* a; b */", :postgres) ==
+               "SELECT * FROM t WHERE a = ?"
     end
 
     test "a quote together with something one dialect reads differently is withheld" do
@@ -690,6 +703,56 @@ defmodule UpstatePhoenix.SqlTextTest do
       {%{"endpoints" => [row]} = section, _} = Performance.section(nil, now())
       assert row["view_ms"] == 10
       assert section["jobs"] == []
+    end
+  end
+
+  describe "step_text/3" do
+    test "the default rule gives a reason for every withheld statement" do
+      assert {@withheld, "unknown_database", nil} = SqlText.step_text("SELECT 1", :other, nil)
+      assert {@withheld, "not_a_query", nil} = SqlText.step_text("SET x = 'y'", :postgres, nil)
+
+      assert {@withheld, "multiple_statements", nil} =
+               SqlText.step_text("SELECT 1; SELECT 2", :postgres, nil)
+
+      assert {@withheld, "unclear_quoting", nil} =
+               SqlText.step_text("SELECT caf\u00e9 FROM t WHERE a = 'x'", :postgres, nil)
+    end
+
+    test "the looser rule shows more, says which switch, and still replaces every literal" do
+      sql = "SELECT caf\u00e9 FROM t WHERE a = 'x' AND b = 7"
+
+      for rule <- [:project, :app] do
+        assert {"SELECT caf\u00e9 FROM t WHERE a = ? AND b = ?", nil, ^rule} =
+                 SqlText.step_text(sql, :postgres, rule)
+      end
+
+      assert {"SELECT * FROM t WHERE a = ?", nil, nil} =
+               SqlText.step_text("SELECT * FROM t WHERE a = 'x'", :postgres, :app)
+
+      for dialect <- [:postgres, :mysql, :sqlite] do
+        assert {"SELECT caf\u00e92 FROM t", nil, :app} =
+                 SqlText.step_text("SELECT caf\u00e92 FROM t", dialect, :app)
+      end
+    end
+
+    test "the looser rule still withholds what it cannot make safe, never raw" do
+      for sql <- [
+            "SELECT * FROM t WHERE a = E'x\\'secret'",
+            "SELECT * FROM t WHERE a = 'x\\' OR b = 'secret'",
+            "SELECT foo$a$, 'x$a$ secret notes'",
+            "SELECT [a'b], 'secret notes'",
+            "SELECT 'a' -- it's 'secret notes'",
+            "SELECT 1; SET application_name = secret",
+            "SET application_name = secret"
+          ] do
+        for dialect <- [:postgres, :mysql, :sqlite] do
+          {text, _reason, _more} = SqlText.step_text(sql, dialect, :project)
+          refute text =~ "secret", "#{dialect}: #{sql}"
+        end
+      end
+
+      assert {@withheld, "unknown_database", nil} =
+               SqlText.step_text("SELECT 1", :other, :project)
     end
   end
 end

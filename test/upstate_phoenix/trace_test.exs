@@ -161,6 +161,9 @@ defmodule UpstatePhoenix.TraceTest do
       assert cfg.keys == %{"k3a9f01c" => "s3", "k77b2e0d" => "s2"}
       assert cfg.max_steps == 500
       assert cfg.max_age == 3600
+      assert cfg.more_query_text == false
+
+      assert Trace.parse_settings(put_in(body, ["trace", "more_query_text"], true)).more_query_text
 
       huge = put_in(body, ["trace", "max_steps"], 5_000)
       assert Trace.parse_settings(huge).max_steps == 1000
@@ -355,6 +358,37 @@ defmodule UpstatePhoenix.TraceTest do
       query("SELECT 1; DROP TABLE x WHERE y = 'abc'", 3.0)
       [_root, step] = finish()
       refute step["name"] =~ "abc"
+    end
+
+    test "a withheld query step says why; the default rule stays strict" do
+      begin("req-1")
+      query("SELECT caf\u00e9 FROM t WHERE a = 'x'", 3.0)
+      [_root, step] = finish()
+      assert step["name"] == "[query withheld]"
+      assert step["withheld"] == "unclear_quoting"
+      refute Map.has_key?(step, "shown_more")
+    end
+
+    test "the project setting shows more query text and says so" do
+      put_config(config(1.0, %{more_query_text: true}))
+      begin("req-1")
+      query("SELECT caf\u00e9 FROM t WHERE a = 'secret'", 3.0)
+      [_root, step] = finish()
+      assert step["name"] == "SELECT caf\u00e9 FROM t WHERE a = ?"
+      assert step["shown_more"] == "project"
+      refute Map.has_key?(step, "withheld")
+      refute inspect(step) =~ "secret"
+    end
+
+    test "the app config option shows more query text and says so" do
+      Application.put_env(:upstate_phoenix, :trace_more_query_text, true)
+      on_exit(fn -> Application.delete_env(:upstate_phoenix, :trace_more_query_text) end)
+      put_config(config(1.0, %{more_query_text: true}))
+      begin("req-1")
+      query("SELECT caf\u00e9 FROM t WHERE a = 'secret'", 3.0)
+      [_root, step] = finish()
+      assert step["shown_more"] == "app"
+      refute inspect(step) =~ "secret"
     end
 
     test "a query on an unknown adapter is withheld" do

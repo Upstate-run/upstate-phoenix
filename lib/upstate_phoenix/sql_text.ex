@@ -52,6 +52,80 @@ defmodule UpstatePhoenix.SqlText do
   def normalize(sql, dialect) when dialect in @dialects, do: scan(sql, dialect)
   def normalize(_sql, _dialect), do: @withheld
 
+  @doc """
+  The text for one trace step: `{name, withheld_reason, shown_more}`. `loose` is `nil`, `:project`
+  or `:app`: which switch turned on the looser rule (it drops the non-ASCII input check and allows non-ASCII letters in identifiers;
+  every literal is still replaced; the ambiguity, `$`, backslash, single-statement and output checks still apply).
+  `shown_more` is that switch's name when the text is shown only because of it.
+  """
+  def step_text(sql, dialect, loose) do
+    case scan_reason(sql, dialect, loose != nil) do
+      {:ok, text} ->
+        text = UpstatePhoenix.Scrubber.message(text)
+
+        if safe_output?(text, loose != nil) do
+          {text, nil, if(loose && strict_reason(sql, dialect) != nil, do: loose)}
+        else
+          {@withheld, "unsafe_output", nil}
+        end
+
+      {:withheld, reason} ->
+        {@withheld, reason, nil}
+    end
+  end
+
+  # One statement at most. Strings and comments are already gone from `text`, so a `;` inside
+  # quotes (`'&nbsp;'`) is not counted; any other `;` but a single trailing one withholds.
+  defp finish(@withheld), do: {:withheld, "unsafe_output"}
+
+  defp finish(text) do
+    if String.contains?(Regex.replace(rx(:trailing_semicolon), text, ""), ";"),
+      do: {:withheld, "multiple_statements"},
+      else: {:ok, text}
+  end
+
+  defp strict_reason(sql, dialect) do
+    case scan_reason(sql, dialect, false) do
+      {:ok, _} -> nil
+      {:withheld, reason} -> reason
+    end
+  end
+
+  defp scan_reason(_sql, dialect, _loose) when dialect not in @dialects,
+    do: {:withheld, "unknown_database"}
+
+  defp scan_reason(sql, dialect, loose) do
+    s = sql |> to_string() |> clip() |> hex_literals(dialect)
+
+    cond do
+      loose and not String.valid?(s) ->
+        {:withheld, "unclear_quoting"}
+
+      # The looser rule drops the non-ASCII check only. A `$` that is not a placeholder still
+      # withholds (it can join an identifier and a quoted value into a false delimiter), and so
+      # does a backslash (it can escape a quote and leave a value outside the scan).
+      loose and Regex.match?(~r/\$(?!\d)|\\/, s) ->
+        {:withheld, "unclear_quoting"}
+
+      not loose and (not ascii?(s) or Regex.match?(rx(:raw_gate), s)) ->
+        {:withheld, "unclear_quoting"}
+
+      true ->
+        s = strip_edge_comments(s)
+
+        cond do
+          not Regex.match?(rx(:data_statement), s) ->
+            {:withheld, "not_a_query"}
+
+          ambiguous?(s, dialect) ->
+            {:withheld, "unclear_quoting"}
+
+          true ->
+            finish(reduce(s, dialect, loose))
+        end
+    end
+  end
+
   @doc "The same scan for an unknown dialect, used only to tell shapes apart locally (never sent)."
   def shape_text(sql, dialect),
     do: scan(sql, if(dialect in @dialects, do: dialect, else: :sqlite))
@@ -65,23 +139,9 @@ defmodule UpstatePhoenix.SqlText do
   ## Scanning
 
   defp scan(sql, dialect) do
-    s = sql |> to_string() |> clip() |> hex_literals(dialect)
-
-    cond do
-      # Raw-input gate: a `$` that is not a `$<digits>` placeholder, a backslash or any
-      # non-ASCII byte could start a quoting form this scanner does not know.
-      not ascii?(s) or Regex.match?(rx(:raw_gate), s) ->
-        @withheld
-
-      true ->
-        s = strip_edge_comments(s)
-
-        cond do
-          not Regex.match?(rx(:data_statement), s) -> @withheld
-          String.contains?(Regex.replace(rx(:trailing_semicolon), s, ""), ";") -> @withheld
-          ambiguous?(s, dialect) -> @withheld
-          true -> reduce(s, dialect)
-        end
+    case scan_reason(sql, dialect, false) do
+      {:ok, text} -> text
+      {:withheld, _reason} -> @withheld
     end
   end
 
@@ -99,9 +159,12 @@ defmodule UpstatePhoenix.SqlText do
   defp ascii?(<<c, rest::binary>>) when c < 128, do: ascii?(rest)
   defp ascii?(_), do: false
 
-  defp reduce(s, dialect) do
+  defp literal_key(true), do: :literals_unicode
+  defp literal_key(_), do: :literals
+
+  defp reduce(s, dialect, loose) do
     s =
-      Regex.replace(rx({:literals, dialect}), s, fn m ->
+      Regex.replace(rx({literal_key(loose), dialect}), s, fn m ->
         cond do
           String.starts_with?(m, ["-", "#", "/*"]) ->
             " "
@@ -124,7 +187,7 @@ defmodule UpstatePhoenix.SqlText do
       |> then(&Regex.replace(rx(:whitespace), &1, " "))
       |> String.trim()
 
-    if safe_output?(s), do: s, else: @withheld
+    if safe_output?(s, loose), do: s, else: @withheld
   end
 
   # A leading or trailing comment with plain text in it (the usual query-tag comment) reads
@@ -171,6 +234,15 @@ defmodule UpstatePhoenix.SqlText do
   end
 
   def safe_output?(_), do: false
+
+  @doc false
+  # The looser rule allows non-ASCII letters in identifiers; nothing else changes.
+  def safe_output?(text, true) when is_binary(text) do
+    String.valid?(text) and Regex.match?(rx(:safe_output_loose), text) and
+      not Regex.match?(rx(:digit_outside_name_loose), text)
+  end
+
+  def safe_output?(text, _), do: safe_output?(text)
 
   ## Regular expressions (compiled once, kept in :persistent_term)
 
@@ -257,13 +329,28 @@ defmodule UpstatePhoenix.SqlText do
     )
   end
 
+  defp build(:digit_outside_name_loose), do: Regex.compile!(~S"(?<![\p{L}\p{N}_])\d", "u")
+
+  defp build(:safe_output_loose) do
+    Regex.compile!(
+      ~S"\A(?:[\p{L}_][\p{L}\p{N}_]*+|[?\s(),.;*=<>!+\-/%|&^~:@\[\]]|\x22[\p{L}_][\p{L}\p{N}_]*\x22|`[\p{L}_][\p{L}\p{N}_]*`|\[[\p{L}_][\p{L}\p{N}_]*\])*+\z",
+      "u"
+    )
+  end
+
   # What is removed, by dialect. Strings run to the end of the text when unterminated. Double
   # quotes are an identifier only on PostgreSQL (on MySQL and SQLite they can be a string, so
   # they go). Block comments nest on PostgreSQL only. Backticks quote on MySQL and SQLite,
   # square brackets on SQLite only. PostgreSQL `--` ends at CR or LF; MySQL `--` needs
   # whitespace after it and ends at LF. Dollar quoting never reaches here: the raw-input gate
   # withholds any `$` that is not a placeholder.
-  defp build({:literals, dialect}) do
+  defp build({:literals, dialect}), do: Regex.compile!(literal_source(dialect), "s")
+
+  # The same scan with Unicode-aware word boundaries, so a digit that ends a non-ASCII identifier
+  # (`café2`) is not mistaken for a number. Used only by the looser rule.
+  defp build({:literals_unicode, dialect}), do: Regex.compile!(literal_source(dialect), "su")
+
+  defp literal_source(dialect) do
     nested = ~S"(?<c>/\*(?:(?!/\*|\*/).|(?&c))*+(?:\*/|\z))"
     flat = ~S"/\*.*?(?:\*/|\z)"
     single = ~S"'(?:[^']++|'')*+(?:'|\z)"
@@ -297,6 +384,6 @@ defmodule UpstatePhoenix.SqlText do
           Enum.join([~S"--[^\n]*", flat, backtick, bracket, single, double, common], "|")
       end
 
-    Regex.compile!(source, "s")
+    source
   end
 end
