@@ -41,7 +41,7 @@ defmodule UpstatePhoenix.Trace do
   @generated_rid :upstate_trace_generated_rid
   @nested :upstate_trace_nested
   @job_rid :upstate_trace_job_rid
-  @max_steps 50
+  @max_steps 1000
   @max_force_per_minute 60
   @max_partial_per_minute 30
   @max_raw_sql 4_096

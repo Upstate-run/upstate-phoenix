@@ -1,3 +1,7 @@
+# 0.12.2
+
+- A traced request now keeps up to 1,000 steps in each app, up from 50.
+
 # 0.12.1
 
 - Requests are now traced even when your app does not set an `x-request-id` header.

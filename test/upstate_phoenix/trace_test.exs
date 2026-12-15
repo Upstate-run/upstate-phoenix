@@ -159,8 +159,11 @@ defmodule UpstatePhoenix.TraceTest do
       assert cfg.rate == 0.25
       assert cfg.current == {"k3a9f01c", "s3"}
       assert cfg.keys == %{"k3a9f01c" => "s3", "k77b2e0d" => "s2"}
-      assert cfg.max_steps == 50
+      assert cfg.max_steps == 500
       assert cfg.max_age == 3600
+
+      huge = put_in(body, ["trace", "max_steps"], 5_000)
+      assert Trace.parse_settings(huge).max_steps == 1000
     end
 
     test "is off without keys or without the block" do
@@ -375,6 +378,38 @@ defmodule UpstatePhoenix.TraceTest do
       refute Jason.encode!(steps) =~ "private"
       durations = for s <- steps, s["kind"] == "query", do: s["duration_ms"]
       assert Enum.min(durations) >= 72.0 or Enum.min(durations) <= 0.1
+    end
+
+    test "a large request is admitted in part, not dropped, when the shared queue is nearly full" do
+      gen = Trace.generation()
+
+      filler =
+        for n <- 1..4_500, do: %{"kind" => "query", "name" => "f#{n}", "request_id" => "other"}
+
+      Steps.push(filler, gen)
+
+      big =
+        [%{"kind" => "request", "name" => "R", "request_id" => "big", "dropped" => 2}] ++
+          for(
+            n <- 1..999,
+            do: %{
+              "kind" => "query",
+              "name" => "q#{n}",
+              "request_id" => "big",
+              "error" => n == 999
+            }
+          )
+
+      Steps.push(big, gen)
+
+      drained = Stream.repeatedly(&Steps.take/0) |> Enum.take_while(&(&1 != [])) |> List.flatten()
+      mine = Enum.filter(drained, &(&1["request_id"] == "big"))
+
+      assert length(drained) == 5_000
+      root = Enum.find(mine, &(&1["kind"] == "request"))
+      assert root["dropped"] == 2 + (999 - 499)
+      assert Enum.any?(mine, &(&1["error"] == true)), "errors are kept first"
+      assert length(mine) == 500
     end
 
     test "an untraced request collects nothing" do
