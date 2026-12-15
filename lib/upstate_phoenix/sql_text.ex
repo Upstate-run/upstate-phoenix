@@ -65,7 +65,7 @@ defmodule UpstatePhoenix.SqlText do
   ## Scanning
 
   defp scan(sql, dialect) do
-    s = sql |> to_string() |> clip()
+    s = sql |> to_string() |> clip() |> hex_literals(dialect)
 
     cond do
       # Raw-input gate: a `$` that is not a `$<digits>` placeholder, a backslash or any
@@ -84,6 +84,12 @@ defmodule UpstatePhoenix.SqlText do
         end
     end
   end
+
+  # A bytea hex literal ('\x41..') cannot be misread in either standard_conforming_strings mode:
+  # the backslash is followed only by `x` and hex digits, so it never escapes a quote. It is
+  # replaced first, on PostgreSQL only; any other backslash still withholds the statement.
+  defp hex_literals(s, :postgres), do: Regex.replace(rx(:bytea_hex), s, "?")
+  defp hex_literals(s, _dialect), do: s
 
   defp clip(s) do
     if byte_size(s) > @max_scan, do: binary_part(s, 0, @max_scan), else: s
@@ -182,6 +188,10 @@ defmodule UpstatePhoenix.SqlText do
 
   # A `$` that is not `$<digits>`, a backslash, or any non-ASCII byte.
   defp build(:raw_gate), do: Regex.compile!(~S"\$(?!\d)|\\|[^\x00-\x7f]", "s")
+
+  # A quote not preceded by a word character, quote or backslash (so not E'..', x'..' or an
+  # escaped quote), then `\x`, hex digits only, and the closing quote.
+  defp build(:bytea_hex), do: Regex.compile!(~S"(?<![A-Za-z0-9_$'\\])'\\x[0-9A-Fa-f]*'(?!')")
 
   defp build(:data_statement),
     do:

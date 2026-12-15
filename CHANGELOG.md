@@ -1,3 +1,7 @@
+# 0.12.6
+
+- Database query text now shows in traces for more queries.
+
 # 0.12.5
 
 - Database query text now shows in traces for more queries.

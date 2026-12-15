@@ -113,6 +113,48 @@ defmodule UpstatePhoenix.SqlTextTest do
     end
   end
 
+  describe "bytea hex literals" do
+    test "normalise on postgres with every value replaced" do
+      cases = [
+        {~S|INSERT INTO "outbox_messages" ("created_at","channel","payload","channel_hash") VALUES ('2026-01-01 00:00:00', '\x70726f6265', '\x7b2261223a317d', 123)|,
+         ~S|INSERT INTO "outbox_messages" ("created_at","channel","payload","channel_hash") VALUES (?)|},
+        {~S|SELECT "t".* FROM "t" WHERE "t"."blob" = '\x'|,
+         ~S|SELECT "t".* FROM "t" WHERE "t"."blob" = ?|},
+        {~S|SELECT "t".* FROM "t" WHERE "t"."blob" = '\xDEADBEEF01'|,
+         ~S|SELECT "t".* FROM "t" WHERE "t"."blob" = ?|}
+      ]
+
+      for {sql, expected} <- cases do
+        out = SqlText.normalize(sql, :postgres)
+        assert out == expected, sql
+        refute String.contains?(out, "'")
+        refute String.contains?(out, "\\")
+        refute Regex.match?(~r/(?<![A-Za-z0-9_])\d/, out)
+        assert SqlText.text(sql, :postgres) == expected
+      end
+    end
+
+    test "lookalikes and other backslashes stay withheld" do
+      for sql <- [
+            ~S|SELECT * FROM t WHERE a = '\x7g'|,
+            ~S|SELECT * FROM t WHERE a = '\x41\'|,
+            ~S|SELECT * FROM t WHERE a = E'\x41'|,
+            ~S|SELECT * FROM t WHERE a = '\x41' AND b = 'q\'' |,
+            ~S|SELECT * FROM t WHERE a = 'it''\x41'|,
+            ~S|SELECT * FROM t WHERE a = 'x\'|,
+            ~S|SELECT * FROM t WHERE a = '\''|,
+            ~S|SELECT * FROM t WHERE a = 1 \ 2|,
+            ~S|SELECT * FROM t WHERE a = '\x41' \ b|
+          ] do
+        assert SqlText.normalize(sql, :postgres) == @withheld, sql
+      end
+
+      for d <- [:mysql, :sqlite] do
+        assert SqlText.normalize(~S|SELECT * FROM t WHERE a = '\x41'|, d) == @withheld
+      end
+    end
+  end
+
   describe "gates" do
     test "a dollar sign that is not a placeholder, a backslash or a non-ASCII character withholds" do
       secret = "private visit notes"
