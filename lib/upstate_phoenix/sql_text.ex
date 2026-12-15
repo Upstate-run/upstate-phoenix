@@ -79,7 +79,7 @@ defmodule UpstatePhoenix.SqlText do
         cond do
           not Regex.match?(rx(:data_statement), s) -> @withheld
           String.contains?(Regex.replace(rx(:trailing_semicolon), s, ""), ";") -> @withheld
-          ambiguous?(s) -> @withheld
+          ambiguous?(s, dialect) -> @withheld
           true -> reduce(s, dialect)
         end
     end
@@ -133,13 +133,32 @@ defmodule UpstatePhoenix.SqlText do
   # A statement with a quote and also anything one dialect could read differently (comment
   # markers, backticks, brackets, `$tag`, control characters, a double quote that is not a plain
   # identifier) is withheld whole rather than guessed at.
-  defp ambiguous?(s) do
-    Regex.match?(rx(:ambiguity_markers), s) and
+  #
+  # `#`, backtick and `[` open a comment or a quoted name only on MySQL and SQLite. On PostgreSQL
+  # they are ordinary characters inside a string literal (`'[]'`, `'#tag'`), so there they only
+  # count outside a literal, except `[` in a balanced `ARRAY[...]` (array syntax); a malformed statement could
+  # otherwise be read two ways.
+  defp postgres_marked_outside_literal?(s) do
+    # A literal leaves a `?`, so the text on either side cannot join into one token.
+    bare = Regex.replace(rx(:postgres_literal), s, "?")
+
+    # A quote left over is an unterminated literal: brackets near it cannot be trusted.
+    (String.contains?(bare, "'") and String.contains?(bare, "[")) or
+      Regex.match?(rx(:postgres_outside_literal), bare) or
+      String.contains?(Regex.replace(rx(:postgres_array), bare, ""), "[")
+  end
+
+  defp ambiguous?(s, dialect) do
+    marked? =
+      Regex.match?(rx({:ambiguity_markers, dialect}), s) or
+        (dialect == :postgres and postgres_marked_outside_literal?(s))
+
+    marked? and
       (String.contains?(s, "'") or
          String.contains?(Regex.replace(rx(:plain_double_quoted), s, ""), "\x22"))
   end
 
-  @doc "Output gate: ASCII identifiers, `?`, operators, punctuation and plain quoted names only."
+  @doc "Output gate: ASCII identifiers, `?`, operators, punctuation (brackets only for `ARRAY[..]`, with nothing but gate-passing text inside) and plain quoted names."
   def safe_output?(text) when is_binary(text) do
     ascii?(text) and Regex.match?(rx(:safe_output), text) and
       not Regex.match?(rx(:digit_outside_name), text)
@@ -173,8 +192,26 @@ defmodule UpstatePhoenix.SqlText do
 
   defp build(:trailing_semicolon), do: Regex.compile!(~S";\s*\z")
 
-  defp build(:ambiguity_markers),
+  defp build({:ambiguity_markers, :postgres}),
+    do: Regex.compile!(~S"--|/\*|\*/|\$[^\d\s]|[\r\f\x0b\x00-\x08\x0e-\x1f]")
+
+  defp build({:ambiguity_markers, _}),
     do: Regex.compile!(~S"--|/\*|\*/|#|`|\[|\$[^\d\s]|[\r\f\x0b\x00-\x08\x0e-\x1f]")
+
+  defp build(:postgres_literal), do: Regex.compile!(~S"'(?:[^']|'')*'", "s")
+  defp build(:postgres_outside_literal), do: Regex.compile!(~S"#|`")
+
+  # A PostgreSQL array, checked as a whole once literals are marked `?`: elements are `?`,
+  # numbers, placeholders, null/true/false, parenthesised values or nested arrays, each with
+  # optional `::type` casts, separated by commas. Anything else inside the brackets (a bare
+  # word, two values with no comma) means the quotes did not line up the way the statement
+  # was written (`ARRAY[1'b], '::x'`), so the array is not trusted and the statement is withheld.
+  defp build(:postgres_array),
+    do:
+      Regex.compile!(
+        ~S"ARRAY\s*(?<arr>\[\s*(?:(?<e>(?:\(\s*(?&e)\s*\)|\?|-?\d[\d.]*|\$\d+|null|true|false|(?&arr))(?:\s*::\s*[a-z_]\w*(?:\s+(?:varying|precision))?)*)(?:\s*,\s*(?&e))*)?\s*\])",
+        "i"
+      )
 
   defp build(:plain_double_quoted), do: Regex.compile!(~S'"[A-Za-z_][A-Za-z0-9_$]*"')
   defp build(:plain_identifier), do: Regex.compile!(~S'\A"[A-Za-z_][A-Za-z0-9_$]*"\z')
@@ -206,7 +243,7 @@ defmodule UpstatePhoenix.SqlText do
   # plain quoted names. Possessive, so a failing text is rejected without backtracking.
   defp build(:safe_output) do
     Regex.compile!(
-      ~S"\A(?:[A-Za-z_][A-Za-z0-9_]*+|[?\s(),.;*=<>!+\-/%|&^~:@]|\x22[A-Za-z_][A-Za-z0-9_]*\x22|`[A-Za-z_][A-Za-z0-9_]*`|\[[A-Za-z_][A-Za-z0-9_]*\])*+\z"
+      ~S"\A(?:[A-Za-z_][A-Za-z0-9_]*+|[?\s(),.;*=<>!+\-/%|&^~:@\[\]]|\x22[A-Za-z_][A-Za-z0-9_]*\x22|`[A-Za-z_][A-Za-z0-9_]*`|\[[A-Za-z_][A-Za-z0-9_]*\])*+\z"
     )
   end
 

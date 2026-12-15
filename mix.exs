@@ -1,7 +1,7 @@
 defmodule UpstatePhoenix.MixProject do
   use Mix.Project
 
-  @version "0.12.4"
+  @version "0.12.5"
   @docs_url "https://upstate.cloud/docs/phoenix"
 
   def project do

@@ -133,6 +133,69 @@ defmodule UpstatePhoenix.SqlTextTest do
                "SELECT * FROM t WHERE a = ?"
     end
 
+    test "postgres brackets, hashes and backticks inside literals are normalised" do
+      cases = [
+        {~s|SELECT "shops".* FROM "shops" WHERE "shops"."tags" = '[]'|,
+         ~s|SELECT "shops".* FROM "shops" WHERE "shops"."tags" = ?|},
+        {~s|SELECT COUNT(*) FROM "shops" WHERE "note" NOT LIKE '[x%'|,
+         ~s|SELECT COUNT(*) FROM "shops" WHERE "note" NOT LIKE ?|},
+        {~s|SELECT "shops".* FROM "shops" WHERE "name" = '#tag'|,
+         ~s|SELECT "shops".* FROM "shops" WHERE "name" = ?|},
+        {~s|SELECT "shops".* FROM "shops" WHERE "name" = 'a`b'|,
+         ~s|SELECT "shops".* FROM "shops" WHERE "name" = ?|}
+      ]
+
+      for {sql, expected} <- cases do
+        out = SqlText.normalize(sql, :postgres)
+        assert out == expected, sql
+        assert SqlText.text(sql, :postgres) == expected
+        refute String.contains?(out, "'")
+        refute Regex.match?(~r/(?<![A-Za-z0-9_])\d/, out)
+
+        for d <- [:mysql, :sqlite] do
+          assert SqlText.normalize(sql, d) == @withheld, "#{d}: #{sql}"
+        end
+      end
+    end
+
+    test "postgres array syntax keeps its shape without values" do
+      sql =
+        ~s|INSERT INTO "events" ("name") VALUES ('a') ON CONFLICT ("name") WHERE ((name)::text = ANY (ARRAY[('first_one'::character varying)::text, ('second_two'::character varying)::text]))|
+
+      out = SqlText.normalize(sql, :postgres)
+
+      assert out ==
+               ~s|INSERT INTO "events" ("name") VALUES (?) ON CONFLICT ("name") WHERE ((name)::text = ANY (ARRAY[(?::character varying)::text, (?::character varying)::text]))|
+
+      refute String.contains?(out, "'")
+      refute Regex.match?(~r/(?<![A-Za-z0-9_])\d/, out)
+
+      assert SqlText.normalize("SELECT ARRAY ['a']", :postgres) == "SELECT ARRAY [?]"
+
+      assert SqlText.normalize("SELECT ARRAY[['a'], ['b']]", :postgres) ==
+               "SELECT ARRAY[[?], [?]]"
+
+      for bad <- [
+            "SELECT [a'b], 'sEcReT'",
+            "SELECT ARRAY[[a'b], 'sEcReT']",
+            "SELECT ARRAY[a'b], 'sEcReT', 'x]'",
+            "SELECT ARRAY[::text'b], 'sEcReT', 'x]'",
+            "SELECT ARRAY[1'b], 'sEcReT', 'x]'",
+            "SELECT ARRAY[1'b], '::clinical_record', ']'",
+            "SELECT ARRAY[1'b], 'true', ']'",
+            "SELECT ARRAY['b], '::clinical_record]'",
+            "SELECT ARRAY[a'b], 'sEcReT', 'x]', '[x'",
+            "SELECT ARRAY['a'], [b'c], 'sEcReT'",
+            "SELECT `a'b`, 'sEcReT'",
+            "SELECT 1 # c'\n, 'sEcReT'",
+            "SELECT ARRAY[1] -- a\nWHERE x = 'v'"
+          ] do
+        assert SqlText.normalize(bad, :postgres) == @withheld, bad
+      end
+
+      assert SqlText.normalize("SELECT ARRAY['a'] WHERE x = '#a'", :sqlite) == @withheld
+    end
+
     test "only data statements carry text" do
       secret = "private_visit_notes"
 
