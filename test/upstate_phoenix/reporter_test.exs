@@ -234,6 +234,23 @@ defmodule UpstatePhoenix.ReporterTest do
     assert %{size: 2} = Reporter.state()
   end
 
+  test "identical errors from different actions or workers stay separate" do
+    with_context = fn context -> Map.put(frames_item(1), "context", context) end
+    for _ <- 1..2, do: Reporter.report(with_context.(%{"controller_action" => "A#one"}))
+    Reporter.report(with_context.(%{"controller_action" => "B#two"}))
+    Reporter.report(with_context.(%{"worker" => "SomeJob"}))
+    Reporter.report(with_context.(%{"worker" => "OtherJob"}))
+    assert %{size: 4} = Reporter.state()
+    :ok = Reporter.flush()
+
+    assert sent_errors() |> Enum.map(& &1["count"]) |> Enum.sort_by(&(&1 || 0)) == [
+             nil,
+             nil,
+             nil,
+             2
+           ]
+  end
+
   test "errors without in-app frames fold only when their top frames match" do
     lib = fn fun -> [%{"path" => "gem:x", "fn" => fun, "line" => 1, "in_app" => false}] end
     Reporter.report(Map.put(item(1), "frames", lib.("X.a/0")))

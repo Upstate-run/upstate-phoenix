@@ -331,7 +331,8 @@ defmodule UpstatePhoenix.Reporter do
   @key_frames 3
 
   @doc false
-  # Identical means the same kind, class, scrubbed message, hour and top in-app frames.
+  # Identical means the same kind, class, scrubbed message, action or worker, hour and top
+  # in-app frames.
   def coalesce_key(item) do
     # The top in-app frames, else the top frames, as the server's fingerprint does.
     all = item |> Map.get("frames", []) |> List.wrap() |> Enum.filter(&is_map/1)
@@ -344,7 +345,10 @@ defmodule UpstatePhoenix.Reporter do
       |> Enum.take(@key_frames)
       |> Enum.map(&{&1["path"], &1["fn"], &1["line"]})
 
-    {item["kind"], item["class"], item["message"], hour(item["at"]), frames}
+    context = if is_map(item["context"]), do: item["context"], else: %{}
+
+    {item["kind"], item["class"], item["message"], hour(item["at"]), context["controller_action"],
+     context["worker"], frames}
   end
 
   # The server books a count at the item's hour, so repeats from another hour are another item.
