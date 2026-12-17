@@ -667,10 +667,14 @@ defmodule UpstatePhoenix.Reporter do
     if name == "", do: "unknown", else: name
   end
 
+  @doc false
+  def version_env, do: ~w(UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION)
+
   defp app_version do
     version =
-      [System.get_env("KAMAL_VERSION"), System.get_env("APP_VERSION")]
-      |> Enum.find(&(is_binary(&1) and &1 != ""))
+      version_env()
+      |> Enum.map(&String.trim(System.get_env(&1) || ""))
+      |> Enum.find(&(&1 != ""))
 
     (version || "unknown") |> String.slice(0, 128)
   end

@@ -86,7 +86,7 @@ defmodule UpstatePhoenix.Health do
   end
 
   defp version do
-    ["APP_VERSION", "KAMAL_VERSION"]
+    UpstatePhoenix.Reporter.version_env()
     |> Enum.map(&(System.get_env(&1) || ""))
     |> Enum.map(&String.trim/1)
     |> Enum.find("unknown", &(&1 != ""))

@@ -16,7 +16,7 @@ defmodule UpstatePhoenix.PlugTest do
     :ok = Sandbox.checkout(TestRepo)
     Sandbox.mode(TestRepo, {:shared, self()})
 
-    for var <- ~w(UPSTATE_HEALTH_TOKEN APP_VERSION KAMAL_VERSION) do
+    for var <- ~w(UPSTATE_HEALTH_TOKEN UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION) do
       previous = System.get_env(var)
       System.delete_env(var)
 
@@ -291,6 +291,20 @@ defmodule UpstatePhoenix.PlugTest do
 
       System.delete_env("KAMAL_VERSION")
       assert json(health())["version"] == "unknown"
+    end
+
+    test "version follows UPSTATE_REVISION, APP_VERSION, KAMAL_VERSION, REVISION order" do
+      System.put_env("REVISION", "  rev-1  ")
+      assert json(health())["version"] == "rev-1"
+
+      System.put_env("KAMAL_VERSION", "kamal-7")
+      assert json(health())["version"] == "kamal-7"
+
+      System.put_env("APP_VERSION", "app-2")
+      assert json(health())["version"] == "app-2"
+
+      System.put_env("UPSTATE_REVISION", "up-3")
+      assert json(health())["version"] == "up-3"
     end
 
     test "the environment option is reported" do

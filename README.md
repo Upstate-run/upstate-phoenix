@@ -8,7 +8,7 @@ It is the Phoenix counterpart of the [`upstate-rails`](https://github.com/Upstat
 
 ## What is sent
 
-- App version (`APP_VERSION`, else `KAMAL_VERSION`, else `unknown`), Phoenix, Elixir and OTP versions, the environment (`prod`), and when the VM booted.
+- App version (the first set of `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION`, `REVISION`, else `unknown`), Phoenix, Elixir and OTP versions, the environment (`prod`), and when the VM booted.
 - The reporter name and version (`upstate_phoenix`, `0.7.0`).
 - Whether every configured Ecto repo answers, and whether any of them has migrations that have not run.
 - Database health for the first repo (PostgreSQL only): its size in bytes (`pg_database_size`, this database only, not WAL or other databases), connections in use and `max_connections`, the oldest open transaction's age and the number of sessions idle in transaction (as visible to the app's role), `age(datfrozenxid)` (wraparound headroom), replication lag where this connection can see it, and the 5 largest tables with their total size and estimated live and dead rows. Table names are sent; row data never is.

@@ -1,3 +1,7 @@
+# 0.12.10
+
+- The app version is read from `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION` or `REVISION` (first one set), so apps on Hatchbox and other hosts report a release.
+
 # 0.12.9
 
 - Errors from different endpoints are no longer merged.

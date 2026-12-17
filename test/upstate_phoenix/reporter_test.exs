@@ -45,6 +45,37 @@ defmodule UpstatePhoenix.ReporterTest do
 
   defp respond(%{responses: responses}, list), do: Agent.update(responses, fn _ -> list end)
 
+  test "the batch version follows UPSTATE_REVISION, APP_VERSION, KAMAL_VERSION, REVISION order",
+       _ctx do
+    vars = ~w(UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION)
+    previous = Map.new(vars, &{&1, System.get_env(&1)})
+
+    on_exit(fn ->
+      Enum.each(previous, fn {k, v} ->
+        if v, do: System.put_env(k, v), else: System.delete_env(k)
+      end)
+    end)
+
+    Enum.each(vars, &System.delete_env/1)
+
+    sent_version = fn ->
+      Reporter.report(item(1))
+      :ok = Reporter.flush()
+      assert_receive {:request, _url, _headers, json}
+      {:ok, body} = UpstatePhoenix.JSON.decode(json)
+      body["version"]
+    end
+
+    System.put_env("REVISION", "  rev-1 ")
+    assert sent_version.() == "rev-1"
+    System.put_env("KAMAL_VERSION", "kamal-7")
+    assert sent_version.() == "kamal-7"
+    System.put_env("APP_VERSION", "app-2")
+    assert sent_version.() == "app-2"
+    System.put_env("UPSTATE_REVISION", "up-3")
+    assert sent_version.() == "up-3"
+  end
+
   test "sends a gzip batch with the bearer, schema 1 and the contract fields", ctx do
     Reporter.report(item(1))
     :ok = Reporter.flush()
