@@ -1,3 +1,7 @@
+# 0.12.11
+
+- Traced requests report their response status. A request picked by random sampling that ends in 404 is no longer traced, so scanner probes do not use trace samples; forced and inherited traces are still sent.
+
 # 0.12.10
 
 - The app version is read from `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION` or `REVISION` (first one set), so apps on Hatchbox and other hosts report a release.

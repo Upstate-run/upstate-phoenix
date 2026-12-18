@@ -470,6 +470,102 @@ defmodule UpstatePhoenix.TraceTest do
     end
   end
 
+  defmodule MissingRoute do
+    defexception message: "no route", plug_status: 404
+  end
+
+  describe "response status" do
+    setup do
+      put_config(config(1.0))
+      :ok
+    end
+
+    defp finish_with(status) do
+      conn = %{conn_for("x") | status: status}
+      Trace.finish_request(%{name: "PostController#show", conn: conn}, 5_000_000, false, false)
+      Steps.take()
+    end
+
+    test "the request step carries the response status" do
+      begin("req-1")
+      assert [%{"kind" => "request", "status" => 200}] = finish_with(200)
+    end
+
+    test "no status is sent when the conn has none" do
+      begin("req-1")
+      [root] = finish_with(nil)
+      refute Map.has_key?(root, "status")
+    end
+
+    test "a sampled request that ends in 404 sends nothing" do
+      begin("req-1")
+      query("SELECT 1", 1.0)
+      assert Trace.traced?()
+      assert finish_with(404) == []
+    end
+
+    test "a sampled request with another status is sent" do
+      begin("req-1")
+      assert [%{"status" => 403}] = finish_with(403)
+    end
+
+    test "a forced trace that ends in 404 is sent" do
+      put_config(config(0.0))
+      begin("req-7f3a9c1e")
+      assert UpstatePhoenix.force_trace()
+      assert [%{"status" => 404}] = finish_with(404)
+    end
+
+    test "forcing an already sampled trace keeps it on 404" do
+      begin("req-1")
+      assert Trace.traced?()
+      assert UpstatePhoenix.force_trace()
+      assert [%{"status" => 404}] = finish_with(404)
+    end
+
+    defp finish_raised(reason, wrap? \\ true) do
+      reason =
+        if wrap?,
+          do: %Plug.Conn.WrapperError{
+            kind: :error,
+            reason: reason,
+            conn: conn_for("x"),
+            stack: []
+          },
+          else: reason
+
+      metadata = %{name: "PostController#show", conn: conn_for("x"), kind: :error, reason: reason}
+      Trace.finish_request(metadata, 5_000_000, true, false)
+      Steps.take()
+    end
+
+    test "a sampled request that raised a 404 exception sends nothing" do
+      begin("req-1")
+      assert finish_raised(%MissingRoute{}) == []
+      begin("req-1")
+
+      assert finish_raised(%MissingRoute{}, false) == []
+    end
+
+    test "a forced request that raised a 404 exception is sent with 404" do
+      put_config(config(0.0))
+      begin("req-7f3a9c1e")
+      assert UpstatePhoenix.force_trace()
+      assert [%{"status" => 404}] = finish_raised(%MissingRoute{})
+    end
+
+    test "a raised RuntimeError reports 500" do
+      begin("req-1")
+      assert [%{"status" => 500, "error" => true}] = finish_raised(%RuntimeError{message: "x"})
+    end
+
+    test "an inherited trace that ends in 404 is sent" do
+      put_config(config(0.0))
+      begin("req-7f3a9c1e", decision_headers("req-7f3a9c1e"))
+      assert [%{"status" => 404}] = finish_with(404)
+    end
+  end
+
   describe "partial steps" do
     test "an untraced request that errored or became the slow sample sends one partial step" do
       begin("req-7f3a9c1e")

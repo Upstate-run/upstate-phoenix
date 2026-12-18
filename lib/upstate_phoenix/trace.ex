@@ -67,6 +67,11 @@ defmodule UpstatePhoenix.Trace do
   @spec force() :: boolean()
   def force do
     case Process.get(@key) do
+      %{traced: true, reason: :sampled} = ctx ->
+        # Code that forces a trace wins over random sampling: it is no longer a sampled-404 drop.
+        Process.put(@key, %{ctx | reason: :forced})
+        true
+
       %{traced: true} ->
         true
 
@@ -495,7 +500,7 @@ defmodule UpstatePhoenix.Trace do
         # Run inline inside a request or job: it belongs to that trace, and a forced worker
         # raises it.
         Process.put(@nested, Process.get(@nested, 0) + 1)
-        if worker_forced(job) and enclosing.traced == false, do: force()
+        if worker_forced(job), do: force()
         :ok
 
       _ ->
@@ -850,15 +855,24 @@ defmodule UpstatePhoenix.Trace do
   @doc false
   # A router dispatch finished. `sampled?` is true when the slow-request sampler kept it.
   def finish_request(metadata, duration, error?, sampled?) do
+    status = response_status(metadata)
+
     case Process.delete(@key) do
+      # A request picked by random sampling that ends in 404 (a scanner probe, a stale link) is
+      # not worth a trace sample: its buffered steps are discarded, nothing is sent. Forced and
+      # inherited traces are still sent.
+      %{traced: true, reason: :sampled} when status == 404 ->
+        :ok
+
       %{traced: true} = ctx ->
         ms = native_ms(duration)
         name = request_name(metadata)
-        emit_full(ctx, "request", name, ms, error?, error_class(metadata))
+        emit_full(ctx, "request", name, ms, error?, error_class(metadata), status)
 
       %{rid: _} = ctx when error? == true or sampled? == true ->
         ms = native_ms(duration)
-        partial(ctx, "request", request_name(metadata), ms, error?, error_class(metadata))
+
+        partial(ctx, "request", request_name(metadata), ms, error?, error_class(metadata), status)
 
       _ ->
         :ok
@@ -939,6 +953,34 @@ defmodule UpstatePhoenix.Trace do
   # A cancelled or snoozed run is not traced.
   def drop, do: if(nested?(), do: :ok, else: Process.delete(@key) && :ok)
 
+  # The response status of the request, from the conn at the end of the dispatch.
+  # A request that ended in an exception gets the status Plug.Exception maps it to (a 404 for
+  # Ecto.NoResultsError or Phoenix.Router.NoRouteError, else 500), as Phoenix renders it.
+  defp response_status(%{kind: kind, reason: reason} = metadata) do
+    exception_status(kind, reason) || conn_status(metadata)
+  end
+
+  defp response_status(metadata), do: conn_status(metadata)
+
+  defp conn_status(%{conn: %{status: status}}) when is_integer(status), do: status
+  defp conn_status(_), do: nil
+
+  defp exception_status(_kind, %Plug.Conn.WrapperError{kind: k, reason: r}),
+    do: exception_status(k, r)
+
+  defp exception_status(:error, reason) do
+    case Exception.normalize(:error, reason) do
+      %{__exception__: true} = exception -> Plug.Exception.status(exception)
+      _ -> 500
+    end
+  rescue
+    _ -> nil
+  end
+
+  # Exits and throws become a 500.
+  defp exception_status(kind, _reason) when kind in [:exit, :throw], do: 500
+  defp exception_status(_kind, _reason), do: nil
+
   defp native_ms(duration),
     do: System.convert_time_unit(duration, :native, :microsecond) / 1000
 
@@ -993,16 +1035,17 @@ defmodule UpstatePhoenix.Trace do
 
   defp class_of(_kind, _reason), do: nil
 
-  defp emit_full(ctx, kind, name, ms, error?, class) do
-    if current?(ctx), do: do_emit_full(ctx, kind, name, ms, error?, class)
+  defp emit_full(ctx, kind, name, ms, error?, class, status \\ nil) do
+    if current?(ctx), do: do_emit_full(ctx, kind, name, ms, error?, class, status)
   end
 
-  defp do_emit_full(ctx, kind, name, ms, error?, class) do
+  defp do_emit_full(ctx, kind, name, ms, error?, class, status) do
     dropped = max(ctx.seen - ctx.kept, 0)
 
     root =
       step(ctx, ctx.span, ctx.parent, kind, name, 0, ms, error?, class, "full")
       |> Map.put("dropped", dropped)
+      |> put("status", status)
 
     children =
       for {_score, entry} <- ctx.steps, do: child(ctx, entry)
@@ -1096,11 +1139,11 @@ defmodule UpstatePhoenix.Trace do
   end
 
   # One slow or failing step of a request that was not traced.
-  defp partial(ctx, kind, name, ms, error?, class) do
-    if current?(ctx), do: do_partial(ctx, kind, name, ms, error?, class)
+  defp partial(ctx, kind, name, ms, error?, class, status \\ nil) do
+    if current?(ctx), do: do_partial(ctx, kind, name, ms, error?, class, status)
   end
 
-  defp do_partial(ctx, kind, name, ms, error?, class) do
+  defp do_partial(ctx, kind, name, ms, error?, class, status) do
     minute = div(System.os_time(:second), 60)
     key = {:partial, minute}
     n = :ets.update_counter(:upstate_phoenix_settings, key, 1, {key, 0})
@@ -1110,6 +1153,7 @@ defmodule UpstatePhoenix.Trace do
       wire =
         step(ctx, random_id(8), nil, kind, name, 0, ms, error?, class, "partial")
         |> Map.put("dropped", 0)
+        |> put("status", status)
 
       Steps.push([wire], ctx.gen)
     end
