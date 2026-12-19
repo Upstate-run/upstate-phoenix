@@ -82,6 +82,24 @@ defmodule UpstatePhoenix.Config do
       String.downcase(String.trim(System.get_env("UPSTATE_TRACE") || "")) not in ["0", "false"]
   end
 
+  @doc """
+  Adds `upstate_follow` to `config :phoenix, :filter_parameters`, so Phoenix's request log shows
+  `[FILTERED]` for the follow link's code (like Rails). Phoenix's default (`["password"]`) is kept;
+  the `{:keep, keys}` form already filters everything else and is left alone.
+  """
+  def protect_follow_param do
+    case Application.get_env(:phoenix, :filter_parameters, ["password"]) do
+      list when is_list(list) ->
+        unless "upstate_follow" in list,
+          do: Application.put_env(:phoenix, :filter_parameters, list ++ ["upstate_follow"])
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
   @doc "Whether reporting could ever turn on: not switched off and a token is present."
   def errors_possible?, do: errors_mode() != :off and not is_nil(token())
 

@@ -142,6 +142,96 @@ defmodule UpstatePhoenix.TraceTest do
     end
   end
 
+  describe "follow link" do
+    defp follow_token do
+      now = System.os_time(:second)
+      nonce = "AAAAAAAAAAAAAAAAAAAAAA"
+      mac = Trace.signature(@secret, "force-trace\nk1\n#{now + 600}\n#{nonce}")
+      "ft1.k1.#{now + 600}.#{nonce}.#{mac}"
+    end
+
+    defp follow_conn(rid, query) do
+      conn(:get, "/posts?" <> query) |> put_resp_header("x-request-id", rid)
+    end
+
+    setup do
+      :ets.delete(:upstate_phoenix_settings, {:force, div(System.os_time(:second), 60)})
+      :ok
+    end
+
+    test "?upstate_follow=<token> forces a trace like the header" do
+      Trace.begin_request(%{
+        conn: follow_conn("req-link", "a=1&upstate_follow=#{follow_token()}")
+      })
+
+      assert Trace.traced?()
+      assert Trace.request_id() == "req-link"
+    end
+
+    test "a bad or missing token does not force a trace" do
+      Trace.begin_request(%{
+        conn: follow_conn("req-bad", "upstate_follow=ft1.k1.1.AAAAAAAAAAAAAAAAAAAAAA.zz")
+      })
+
+      refute Trace.traced?()
+      Trace.begin_request(%{conn: follow_conn("req-none", "a=1")})
+      refute Trace.traced?()
+    end
+
+    test "the param is never recorded in the trace steps" do
+      token = follow_token()
+      Trace.begin_request(%{conn: follow_conn("req-priv", "upstate_follow=#{token}")})
+      steps = finish()
+      refute inspect(steps) =~ token
+      refute inspect(steps) =~ "upstate_follow"
+    end
+  end
+
+  describe "follow link in Phoenix logs" do
+    setup do
+      old = Application.fetch_env(:phoenix, :filter_parameters)
+
+      on_exit(fn ->
+        case old do
+          {:ok, v} -> Application.put_env(:phoenix, :filter_parameters, v)
+          :error -> Application.delete_env(:phoenix, :filter_parameters)
+        end
+      end)
+    end
+
+    test "upstate_follow joins Phoenix's filter, keeping the default and the host's words" do
+      Application.delete_env(:phoenix, :filter_parameters)
+      UpstatePhoenix.Config.protect_follow_param()
+      assert Application.get_env(:phoenix, :filter_parameters) == ["password", "upstate_follow"]
+
+      Application.put_env(:phoenix, :filter_parameters, ["secret"])
+      UpstatePhoenix.Config.protect_follow_param()
+      UpstatePhoenix.Config.protect_follow_param()
+      assert Application.get_env(:phoenix, :filter_parameters) == ["secret", "upstate_follow"]
+    end
+
+    test "the keep form is left alone" do
+      Application.put_env(:phoenix, :filter_parameters, {:keep, ["id"]})
+      UpstatePhoenix.Config.protect_follow_param()
+      assert Application.get_env(:phoenix, :filter_parameters) == {:keep, ["id"]}
+    end
+
+    test "starting the reporter applies it" do
+      Application.put_env(:phoenix, :filter_parameters, ["password"])
+      pid = Process.whereis(UpstatePhoenix.Reporter)
+
+      if pid do
+        Supervisor.terminate_child(UpstatePhoenix.Supervisor, UpstatePhoenix.Reporter)
+        Supervisor.restart_child(UpstatePhoenix.Supervisor, UpstatePhoenix.Reporter)
+      else
+        {:ok, p} = UpstatePhoenix.Reporter.start_link([])
+        on_exit(fn -> if Process.alive?(p), do: GenServer.stop(p) end)
+      end
+
+      assert "upstate_follow" in Application.get_env(:phoenix, :filter_parameters)
+    end
+  end
+
   describe "settings block" do
     test "parses keys, previous key and bounds" do
       body = %{

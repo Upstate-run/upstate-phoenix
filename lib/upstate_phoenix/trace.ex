@@ -619,7 +619,7 @@ defmodule UpstatePhoenix.Trace do
     {Plug.Conn.get_req_header(conn, "traceparent"), Plug.Conn.get_req_header(conn, "tracestate"),
      case Plug.Conn.get_req_header(conn, "x-upstate-trace") do
        [token | _] -> token
-       _ -> nil
+       _ -> follow_param(conn)
      end}
   end
 
@@ -628,6 +628,23 @@ defmodule UpstatePhoenix.Trace do
        do: {[tp], [ts], nil}
 
   defp incoming(_kind, _source), do: {nil, nil, nil}
+
+  # `?upstate_follow=<token>` is the link form of the `x-upstate-trace` header (the setup page's
+  # "follow one request" link). Read from the raw query string, never stored, logged or recorded.
+  defp follow_param(%Plug.Conn{query_string: qs}) when is_binary(qs) and qs != "" do
+    if String.contains?(qs, "upstate_follow=") do
+      qs
+      |> URI.query_decoder()
+      |> Enum.find_value(fn
+        {"upstate_follow", token} when byte_size(token) <= 256 -> token
+        _ -> nil
+      end)
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp follow_param(_conn), do: nil
 
   defp worker_forced(%{worker: worker}) when is_binary(worker) do
     module =

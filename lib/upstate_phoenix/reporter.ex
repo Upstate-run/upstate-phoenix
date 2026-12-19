@@ -149,6 +149,7 @@ defmodule UpstatePhoenix.Reporter do
   @impl true
   def init(_opts) do
     Process.flag(:trap_exit, true)
+    Config.protect_follow_param()
     :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
 
     state = %{

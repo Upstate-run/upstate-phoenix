@@ -1,3 +1,7 @@
+# 0.13.1
+
+- A request with `?upstate_follow=<code>` is traced like one with the `x-upstate-trace` header, so a link can follow one request. Phoenix logs show it as `[FILTERED]`.
+
 # 0.13.0
 
 - Connected LiveViews now report. Errors, timings and traces cover a LiveView's connected mount, `handle_params` and `handle_event`, and a component's `handle_event`.
