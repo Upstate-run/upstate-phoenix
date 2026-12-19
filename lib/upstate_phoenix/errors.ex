@@ -13,6 +13,11 @@ defmodule UpstatePhoenix.Errors do
       or a 400 from a bad parameter is the app working as designed), plus exits and throws.
       Phoenix emits this event when an action or a plug in the router pipeline raises. An
       exception raised in an endpoint plug before the router produces no event and is not seen.
+    * `[:phoenix, :live_view, :mount | :handle_params | :handle_event, :exception]` and
+      `[:phoenix, :live_component, :handle_event, :exception]`: a `request` error from a
+      connected LiveView, with `controller_action` set to `MyAppWeb.PageLive#handle_event:save`.
+      Every such exception is reported, as it ends the LiveView process. Never the event
+      parameters or the socket.
     * `[:oban, :job, :exception]` (and a `:stop` whose state is `failure` or `discard`): a
       `job` error with the worker module and the wait before the run. Never job arguments, meta
       or the queue name.
@@ -35,11 +40,13 @@ defmodule UpstatePhoenix.Errors do
   @max_class 200
   @router_handler "upstate-phoenix-errors-router"
   @oban_handler "upstate-phoenix-errors-oban"
+  @live_handler "upstate-phoenix-errors-live"
 
   @doc "Attaches the telemetry handlers (idempotent). Returns `:ok`."
   def attach do
     :telemetry.detach(@router_handler)
     :telemetry.detach(@oban_handler)
+    :telemetry.detach(@live_handler)
 
     :telemetry.attach(
       @router_handler,
@@ -55,6 +62,13 @@ defmodule UpstatePhoenix.Errors do
       nil
     )
 
+    :telemetry.attach_many(
+      @live_handler,
+      for(base <- UpstatePhoenix.LiveView.bases(), do: base ++ [:exception]),
+      &__MODULE__.handle_live/4,
+      nil
+    )
+
     :ok
   end
 
@@ -62,6 +76,7 @@ defmodule UpstatePhoenix.Errors do
   def detach do
     :telemetry.detach(@router_handler)
     :telemetry.detach(@oban_handler)
+    :telemetry.detach(@live_handler)
     :ok
   end
 
@@ -94,6 +109,41 @@ defmodule UpstatePhoenix.Errors do
   end
 
   def handle_router(_event, _measurements, _metadata, _config), do: :ok
+
+  # An exception in a connected LiveView or LiveComponent callback. Every one is reported:
+  # it ends the LiveView process, whatever status Plug would map the exception to.
+  @doc false
+  def handle_live(event, _measurements, metadata, _config) do
+    name = UpstatePhoenix.LiveView.name(Enum.drop(event, -1), metadata)
+
+    if name && UpstatePhoenix.Config.errors_enabled?() do
+      kind = Map.get(metadata, :kind, :error)
+      reason = Map.get(metadata, :reason)
+      stacktrace = Map.get(metadata, :stacktrace, [])
+      {kind, reason, stacktrace} = unwrap(kind, reason, stacktrace)
+
+      if kind in [:error, :exit, :throw] and not duplicate?(kind, reason, stacktrace) do
+        module = live_module(metadata)
+        context = %{"controller_action" => name} |> put_if("request_id", live_request_id())
+
+        Reporter.report(
+          build(:request, kind, reason, stacktrace, app_candidates(module, nil), context)
+        )
+      end
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp live_module(%{component: component}) when is_atom(component), do: component
+  defp live_module(%{socket: %{view: view}}) when is_atom(view), do: view
+  defp live_module(_), do: nil
+
+  defp live_request_id, do: UpstatePhoenix.Trace.request_id_of(nil)
 
   @doc false
   def handle_oban([:oban, :job, :exception], measurements, %{job: job} = metadata, _config) do

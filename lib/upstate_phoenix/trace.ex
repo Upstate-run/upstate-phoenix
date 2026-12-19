@@ -493,6 +493,29 @@ defmodule UpstatePhoenix.Trace do
   end
 
   @doc false
+  # Called when a connected LiveView callback starts. There is no conn, and a logger request id
+  # set in the LiveView process outlives one callback, so every callback gets a new id.
+  def begin_live do
+    Process.delete(@generated_rid)
+
+    case settings() do
+      nil ->
+        Process.delete(@key)
+
+      cfg ->
+        rid = live_id()
+        Process.put(@generated_rid, rid)
+        decide(:request, cfg, rid, nil, false)
+    end
+
+    :ok
+  rescue
+    _ -> Process.delete(@key) && :ok
+  end
+
+  defp live_id, do: Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+
+  @doc false
   # Called when an Oban job starts.
   def begin_job(job) when is_map(job) do
     case Process.get(@key) do
@@ -684,12 +707,12 @@ defmodule UpstatePhoenix.Trace do
       _ ->
         case Plug.Conn.get_resp_header(conn, "x-request-id") do
           [id | _] -> valid_id(id)
-          _ -> valid_id(logger_request_id()) || Process.get(@generated_rid)
+          _ -> Process.get(@generated_rid) || valid_id(logger_request_id())
         end
     end
   end
 
-  def request_id_of(_conn), do: valid_id(logger_request_id()) || Process.get(@generated_rid)
+  def request_id_of(_conn), do: Process.get(@generated_rid) || valid_id(logger_request_id())
 
   # An app with no request id anywhere (no Plug.RequestId, or one on a custom header) still
   # gets traced: the id then lives only in the trace context. A header that is present but
@@ -873,6 +896,25 @@ defmodule UpstatePhoenix.Trace do
         ms = native_ms(duration)
 
         partial(ctx, "request", request_name(metadata), ms, error?, error_class(metadata), status)
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  @doc false
+  # A connected LiveView callback finished. Like `finish_request/4`, without a response status.
+  def finish_live(name, duration, error?, sampled?, metadata) do
+    case Process.delete(@key) do
+      %{traced: true} = ctx ->
+        emit_full(ctx, "request", clean(name), native_ms(duration), error?, error_class(metadata))
+
+      %{rid: _} = ctx when error? == true or sampled? == true ->
+        partial(ctx, "request", clean(name), native_ms(duration), error?, error_class(metadata))
 
       _ ->
         :ok

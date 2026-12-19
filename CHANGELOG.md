@@ -1,3 +1,7 @@
+# 0.13.0
+
+- Connected LiveViews now report. Errors, timings and traces cover a LiveView's connected mount, `handle_params` and `handle_event`, and a component's `handle_event`.
+
 # 0.12.11
 
 - Traced requests report their response status. A request picked by random sampling that ends in 404 is no longer traced, so scanner probes do not use trace samples; forced and inherited traces are still sent.

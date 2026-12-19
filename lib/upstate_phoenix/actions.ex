@@ -18,8 +18,9 @@ defmodule UpstatePhoenix.Actions do
       (`MyAppWeb.PostLive.Index#edit`);
     * any other plug routed to is its module name.
 
-  Only the initial HTTP request of a LiveView is a router dispatch. Events and queries on
-  the connected socket are not counted.
+  Only the initial HTTP request of a LiveView is a router dispatch. Callbacks on the
+  connected socket are counted by `UpstatePhoenix.LiveView`, under names such as
+  `MyAppWeb.PostLive.Index#handle_event:save`.
 
   A `forward` to another router dispatches twice in one process. Such a request is counted
   once: the action is the innermost (most specific) route that completed, the duration is
@@ -481,6 +482,8 @@ defmodule UpstatePhoenix.Actions do
       &__MODULE__.handle_dispatch/4,
       nil
     )
+
+    UpstatePhoenix.LiveView.attach()
 
     attach_repos(repos() ++ extra_repos)
   end
