@@ -41,7 +41,7 @@ defmodule UpstatePhoenix.Performance do
 
   One request (or job) that runs the same normalised statement 5 or more times with at least 2
   different bind sets is a hint. Only `{fingerprint, repeats, distinct_binds, total_ms}` per
-  endpoint and minute is sent, three per request at most. The statement is sent normalised (no literals or binds) and scrubbed, cut to 512 bytes.
+  endpoint and minute is sent, three per request at most. The statement is sent normalised (no literals or binds) and scrubbed, cut to 512 bytes. A hint also carries `call_site`, the first line of your own code on the stack as a path relative to the app and a line number (`lib/my_app/blog.ex:42`; never an absolute path or a dependency's frame), read once per statement on its second run in a request. It needs `stacktrace: true` on the repo (Ecto then sends the stack); without it no call site is sent, because the process's own stack is cut too short to reach your code.
 
   ## Bounds
 
@@ -127,6 +127,7 @@ defmodule UpstatePhoenix.Performance do
         min_dur: 0,
         n1: [],
         n1_n: 0,
+        n1_sites: %{},
         render: nil,
         sampling?: settings().sampling != :off
       }
@@ -232,19 +233,83 @@ defmodule UpstatePhoenix.Performance do
         # in an inline literal count as distinct, as different binds do.
         text_hash = :erlang.phash2(query)
         signature = Bitwise.bxor(text_hash, :erlang.phash2(Map.get(metadata, :params)))
-        entry = {{text_hash, repo}, signature, total_us, {query, repo}}
+        key = {text_hash, repo}
+        entry = {key, signature, total_us, {query, repo}}
 
-        %{perf | n1: [entry | n1], n1_n: n + 1}
+        %{
+          perf
+          | n1: [entry | n1],
+            n1_n: n + 1,
+            n1_sites: note_site(perf.n1_sites, key, query, repo, metadata)
+        }
 
       _ ->
         perf
     end
   end
 
+  # Where a repeated statement runs, keyed by its normalised fingerprint so statements that
+  # repeat only after normalisation (`IN` lists of different lengths) count as one. Only when Ecto
+  # sent a stacktrace (the repo has `stacktrace: true`): reading the process stack instead is cut
+  # to the VM's backtrace depth and misses the app's caller, so nothing is guessed. `:once` after
+  # the first run, then the first app line of the stack (`lib/my_app/blog.ex:42`) or `:none`.
+  defp note_site(sites, key, query, repo, metadata) do
+    case Map.get(metadata, :stacktrace) do
+      [_ | _] = stacktrace ->
+        case cached_fingerprint(key, query, repo) do
+          nil -> sites
+          fp -> advance_site(sites, fp, stacktrace, metadata)
+        end
+
+      _ ->
+        sites
+    end
+  end
+
+  defp advance_site(sites, fp, stacktrace, metadata) do
+    case Map.get(sites, fp) do
+      nil -> Map.put(sites, fp, :once)
+      :once -> Map.put(sites, fp, find_site(stacktrace, metadata))
+      _ -> sites
+    end
+  end
+
+  defp find_site(stacktrace, metadata) do
+    # This library's own frames are never the app's.
+    own = fn
+      {module, _, _, _} when is_atom(module) ->
+        :application.get_application(module) == {:ok, :upstate_phoenix}
+
+      _ ->
+        false
+    end
+
+    stacktrace
+    |> Enum.reject(own)
+    |> UpstatePhoenix.Errors.call_site(site_apps(Map.get(metadata, :repo)))
+    |> Kernel.||(:none)
+  rescue
+    _ -> :none
+  end
+
+  defp site_apps(repo) do
+    configured = Application.get_env(:upstate_phoenix, :otp_app)
+
+    owner =
+      with module when is_atom(module) and not is_nil(module) <- repo,
+           {:ok, app} <- :application.get_application(module) do
+        app
+      else
+        _ -> nil
+      end
+
+    Enum.reject([configured, owner], &is_nil/1)
+  end
+
   # Groups a request's statements: raw statements first (at most 64), then merged by their
   # normalised fingerprint, so `IN` lists of different lengths count as one statement.
-  # Returns `%{fingerprint => {count, us, binds, query, fingerprint}}`.
-  defp group_n1(entries) do
+  # Returns `%{fingerprint => {count, us, binds, query, fingerprint, call_site}}`.
+  defp group_n1(entries, sites) do
     entries
     |> Enum.reduce(%{}, fn {q, b, us, query}, acc ->
       case acc do
@@ -265,8 +330,10 @@ defmodule UpstatePhoenix.Performance do
           acc
 
         fp ->
-          Map.update(acc, fp, {count, us, binds, stmt, fp}, fn {c, u, bs, q, f} ->
-            {c + count, u + us, MapSet.union(bs, binds), q, f}
+          site = if is_binary(site = Map.get(sites, fp)), do: site
+
+          Map.update(acc, fp, {count, us, binds, stmt, fp, site}, fn {c, u, bs, q, f, s} ->
+            {c + count, u + us, MapSet.union(bs, binds), q, f, s || site}
           end)
       end
     end)
@@ -543,15 +610,15 @@ defmodule UpstatePhoenix.Performance do
 
   defp record_hints(%{n1_n: n}, _kind, _minute, _name) when n < @n1_min_repeats, do: :ok
 
-  defp record_hints(%{n1: entries, epoch: epoch}, kind, minute, name) do
+  defp record_hints(%{n1: entries, epoch: epoch} = perf, kind, minute, name) do
     entries
-    |> group_n1()
-    |> Enum.filter(fn {_, {count, _us, binds, _q, _fp}} ->
+    |> group_n1(Map.get(perf, :n1_sites, %{}))
+    |> Enum.filter(fn {_, {count, _us, binds, _q, _fp, _site}} ->
       count >= @n1_min_repeats and MapSet.size(binds) >= @n1_min_binds
     end)
-    |> Enum.sort_by(fn {_, {_count, us, _, _, _}} -> -us end)
+    |> Enum.sort_by(fn {_, {_count, us, _, _, _, _}} -> -us end)
     |> Enum.take(@n1_top)
-    |> Enum.each(fn {_, {count, us, binds, query, fp}} ->
+    |> Enum.each(fn {_, {count, us, binds, query, fp, site}} ->
       key = {:h, kind, minute, name, fp}
 
       keep? =
@@ -564,7 +631,7 @@ defmodule UpstatePhoenix.Performance do
         do:
           :ets.insert(
             @table,
-            {key, count, MapSet.size(binds), us, {elem(query, 0), elem(query, 1), epoch}}
+            {key, count, MapSet.size(binds), us, {elem(query, 0), elem(query, 1), epoch, site}}
           )
     end)
   end
@@ -848,30 +915,36 @@ defmodule UpstatePhoenix.Performance do
   defp hints(fresh) do
     current = epoch()
 
-    for {{:h, kind, minute, name, fingerprint}, repeats, binds, us, {_, _, hint_epoch} = query} <-
+    for {{:h, kind, minute, name, fingerprint}, repeats, binds, us,
+         {_, _, hint_epoch, site} = query} <-
           :ets.tab2list(@table),
         fresh.(minute),
         hint_epoch == current do
       %{
         minute: minute,
         total_us: us,
-        wire: %{
-          "kind" => Atom.to_string(kind),
-          "endpoint" => name,
-          "minute" => iso(minute),
-          "fingerprint" => fingerprint,
-          "query" => hint_query(query),
-          "repeats" => repeats,
-          "distinct_binds" => binds,
-          "total_ms" => ms(us)
-        }
+        wire:
+          %{
+            "kind" => Atom.to_string(kind),
+            "endpoint" => name,
+            "minute" => iso(minute),
+            "fingerprint" => fingerprint,
+            "query" => hint_query(query),
+            "repeats" => repeats,
+            "distinct_binds" => binds,
+            "total_ms" => ms(us)
+          }
+          |> put_call_site(site)
       }
     end
     |> Enum.sort_by(&(-&1.total_us))
     |> Enum.take(@max_wire_hints)
   end
 
-  defp hint_query({raw, repo, _epoch}), do: hint_query(raw, SqlText.dialect_of(repo))
+  defp put_call_site(wire, site) when is_binary(site), do: Map.put(wire, "call_site", site)
+  defp put_call_site(wire, _), do: wire
+
+  defp hint_query({raw, repo, _epoch, _site}), do: hint_query(raw, SqlText.dialect_of(repo))
 
   @doc false
   def hint_query(raw, dialect),

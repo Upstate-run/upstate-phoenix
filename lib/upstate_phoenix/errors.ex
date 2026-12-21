@@ -300,6 +300,30 @@ defmodule UpstatePhoenix.Errors do
 
   def frames(_stacktrace, _apps), do: []
 
+  @doc false
+  # The first in-app frame of a stacktrace as `lib/my_app/blog.ex:42`, a path relative
+  # to the app (never absolute) or nil. `apps` are the OTP applications that count as the app.
+  def call_site(stacktrace, apps) when is_list(stacktrace) do
+    stacktrace
+    |> frames(apps)
+    |> Enum.find_value(fn
+      %{"in_app" => true, "path" => path, "line" => line}
+      when is_binary(path) and is_integer(line) and line > 0 ->
+        if safe_site_path?(path), do: "#{path}:#{line}"
+
+      _ ->
+        nil
+    end)
+  end
+
+  def call_site(_stacktrace, _apps), do: nil
+
+  defp safe_site_path?(path),
+    do:
+      byte_size(path) <= 170 and not String.starts_with?(path, "/") and
+        not String.contains?(path, ["..", "//", "\\"]) and
+        not String.starts_with?(path, "gem:") and path != "unknown"
+
   defp frame({module, function, arity_or_args, location}, apps)
        when is_atom(module) and is_atom(function) do
     arity = if is_list(arity_or_args), do: length(arity_or_args), else: arity_or_args

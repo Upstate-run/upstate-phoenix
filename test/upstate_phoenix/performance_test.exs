@@ -437,6 +437,79 @@ defmodule UpstatePhoenix.PerformanceTest do
       assert hint["endpoint"] == "UpstatePhoenix.PerformanceTest.Controller#index"
     end
 
+    test "carries the call site: the first app frame, relative, from the second run on" do
+      level(true, :above_p95)
+      previous = Application.get_env(:upstate_phoenix, :otp_app)
+      Application.put_env(:upstate_phoenix, :otp_app, :plug)
+      on_exit(fn -> Application.put_env(:upstate_phoenix, :otp_app, previous) end)
+
+      stack = [
+        {Ecto.Repo.Queryable, :all, 3, [file: ~c"lib/ecto/repo/queryable.ex", line: 10]},
+        {Plug.Conn, :assign, 3, [file: ~c"/home/builder/app/lib/plug/conn.ex", line: 42]},
+        {Plug.Builder, :call, 2, [file: ~c"lib/plug/builder.ex", line: 7]}
+      ]
+
+      dispatch(fn ->
+        for i <- 1..6 do
+          Actions.handle_query(
+            [:app, :repo, :query],
+            %{query_time: us(1_000), total_time: us(1_000)},
+            %{
+              query: "SELECT * FROM comments WHERE post_id = $1",
+              params: [i],
+              repo: UpstatePhoenix.TestRepo,
+              stacktrace: stack
+            },
+            nil
+          )
+        end
+      end)
+
+      {%{"n_plus_one" => [hint]}, _} = section(now())
+      assert hint["call_site"] == "lib/plug/conn.ex:42"
+      refute JSON.encode!(hint) =~ "/home/builder"
+    end
+
+    test "statements that repeat only after normalisation share one call site" do
+      level(true, :above_p95)
+      previous = Application.get_env(:upstate_phoenix, :otp_app)
+      Application.put_env(:upstate_phoenix, :otp_app, :plug)
+      on_exit(fn -> Application.put_env(:upstate_phoenix, :otp_app, previous) end)
+      stack = [{Plug.Conn, :assign, 3, [file: ~c"lib/plug/conn.ex", line: 42]}]
+
+      dispatch(fn ->
+        for n <- 1..6 do
+          marks = Enum.map_join(1..n, ", ", &"$#{&1}")
+
+          Actions.handle_query(
+            [:app, :repo, :query],
+            %{query_time: us(1_000), total_time: us(1_000)},
+            %{
+              query: "SELECT * FROM comments WHERE post_id IN (#{marks})",
+              params: Enum.to_list(1..n),
+              repo: UpstatePhoenix.TestRepo,
+              stacktrace: stack
+            },
+            nil
+          )
+        end
+      end)
+
+      {%{"n_plus_one" => [hint]}, _} = section(now())
+      assert hint["call_site"] == "lib/plug/conn.ex:42"
+    end
+
+    test "no call site without an app frame" do
+      level(true, :above_p95)
+
+      dispatch(fn ->
+        for i <- 1..6, do: query("SELECT * FROM comments WHERE post_id = $1", [i])
+      end)
+
+      {%{"n_plus_one" => [hint]}, _} = section(now())
+      refute Map.has_key?(hint, "call_site")
+    end
+
     test "the same query with the same binds is not a hint" do
       level(true, :all)
       dispatch(fn -> for _ <- 1..10, do: query("SELECT * FROM t WHERE id = $1", [1]) end)
