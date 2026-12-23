@@ -292,6 +292,10 @@ defmodule UpstatePhoenix.SettingsTest do
     test "the telemetry handlers capture nothing while off", ctx do
       metadata = %{kind: :error, reason: %RuntimeError{message: "boom"}, stacktrace: []}
 
+      # Before the first answer an error is held (`startup_test.exs`); this is an `off` answer.
+      answer(ctx, [ok("off")])
+      :ok = Settings.check_now()
+
       UpstatePhoenix.Errors.handle_router(
         [:phoenix, :router_dispatch, :exception],
         %{},

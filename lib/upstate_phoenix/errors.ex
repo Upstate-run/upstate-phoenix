@@ -1,7 +1,8 @@
 defmodule UpstatePhoenix.Errors do
   @moduledoc """
   Captures unhandled exceptions from Phoenix requests and Oban jobs and hands them, scrubbed,
-  to `UpstatePhoenix.Reporter`. Captures only while error reporting is on: forced with
+  to `UpstatePhoenix.Reporter`. Captures only while error reporting is on (or, just after boot,
+  while that is not yet known; see `UpstatePhoenix.Config.errors_capturable?/0`): forced with
   `config :upstate_phoenix, errors: true` (or `UPSTATE_ERRORS=1`), or, when unset, while Upstate's
   Error reporting setting for the environment is on (`UpstatePhoenix.Settings`); see
   `UpstatePhoenix.Config.errors_enabled?/0`.
@@ -25,7 +26,8 @@ defmodule UpstatePhoenix.Errors do
   ## What is captured
 
   The exception class, the scrubbed message (at most 1,024 bytes), up to 40 stack frames
-  (relative path or `gem:<app>`, line, `Module.function/arity`, `in_app`), the time, and an
+  (relative path or `gem:<app>`, under `apps/NAME/` for an umbrella's apps, line,
+  `Module.function/arity`, `in_app`), the time, and an
   allowlisted context: `route` (the route template), `method`, `status`, `user_agent_class`,
   `controller_action`, `worker`, `queue_wait_ms`, `request_id`. Never request bodies, headers,
   cookies, query strings, parameter values, job arguments or local variables.
@@ -84,7 +86,7 @@ defmodule UpstatePhoenix.Errors do
 
   @doc false
   def handle_router([:phoenix, :router_dispatch, :exception], _measurements, metadata, _config) do
-    if UpstatePhoenix.Config.errors_enabled?() do
+    if UpstatePhoenix.Config.errors_capturable?() do
       kind = Map.get(metadata, :kind, :error)
       reason = Map.get(metadata, :reason)
       stacktrace = Map.get(metadata, :stacktrace, [])
@@ -116,7 +118,7 @@ defmodule UpstatePhoenix.Errors do
   def handle_live(event, _measurements, metadata, _config) do
     name = UpstatePhoenix.LiveView.name(Enum.drop(event, -1), metadata)
 
-    if name && UpstatePhoenix.Config.errors_enabled?() do
+    if name && UpstatePhoenix.Config.errors_capturable?() do
       kind = Map.get(metadata, :kind, :error)
       reason = Map.get(metadata, :reason)
       stacktrace = Map.get(metadata, :stacktrace, [])
@@ -147,7 +149,7 @@ defmodule UpstatePhoenix.Errors do
 
   @doc false
   def handle_oban([:oban, :job, :exception], measurements, %{job: job} = metadata, _config) do
-    if UpstatePhoenix.Config.errors_enabled?() do
+    if UpstatePhoenix.Config.errors_capturable?() do
       kind = Map.get(metadata, :kind, :error)
       reason = Map.get(metadata, :reason) || Map.get(metadata, :error)
       stacktrace = Map.get(metadata, :stacktrace, [])
@@ -165,7 +167,7 @@ defmodule UpstatePhoenix.Errors do
   # error but no stacktrace there.
   def handle_oban([:oban, :job, :stop], measurements, %{job: job, state: state} = metadata, _)
       when state in [:failure, :discard] do
-    if UpstatePhoenix.Config.errors_enabled?() do
+    if UpstatePhoenix.Config.errors_capturable?() do
       reason = Map.get(metadata, :error) || Map.get(metadata, :reason) || state
       report_job(job, measurements, :error, reason, Map.get(metadata, :stacktrace, []))
     end
@@ -332,12 +334,17 @@ defmodule UpstatePhoenix.Errors do
     file = location |> Keyword.get(:file) |> to_text()
     line = Keyword.get(location, :line)
 
+    path = path(file, app, in_app?)
+    app_dir = if in_app?, do: fitting_dir(UpstatePhoenix.Umbrella.app_dir(path, app), path)
+
     %{
-      "path" => path(file, app, in_app?),
+      "path" => in_dir(app_dir, path),
       "fn" => function_name(module, function, arity),
       "in_app" => in_app?
     }
     |> put_if("line", if(is_integer(line) and line in 0..10_000_000, do: line))
+    # Tells Upstate which part of the path to leave out of the error's identity.
+    |> put_if("app_dir", app_dir)
   end
 
   defp frame({fun, arity_or_args, location}, _apps) when is_function(fun) do
@@ -354,6 +361,15 @@ defmodule UpstatePhoenix.Errors do
   defp function_name(module, function, arity) do
     "#{inspect(module)}.#{function}/#{arity}" |> Scrubber.printable() |> Scrubber.cut(@max_path)
   end
+
+  # An umbrella app's files are under `apps/NAME` in the repository (`UpstatePhoenix.Umbrella`).
+  # A path that would not fit with the folder is sent without it: cutting its end would give
+  # the error another identity.
+  defp fitting_dir(nil, _path), do: nil
+  defp fitting_dir(dir, path), do: if(byte_size(dir <> "/" <> path) <= @max_path, do: dir)
+
+  defp in_dir(nil, path), do: path
+  defp in_dir(dir, path), do: dir <> "/" <> path
 
   # In-app frames keep a path relative to the app root. Everything else collapses to the
   # name of the application it belongs to, so a dependency's file layout is never sent.

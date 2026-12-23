@@ -6,6 +6,10 @@ defmodule UpstatePhoenix.Reporter do
   reporting setting on (`UpstatePhoenix.Settings`). While it is off nothing is queued, and
   what was queued is discarded.
 
+  Just after boot, before Upstate has answered, at most 20 errors (64 KB) are held apart from
+  the queue. They join it when the answer is on, and are dropped when it is off or there is
+  none within the wait (`UpstatePhoenix.Settings.holding?/0`). The first ones are kept.
+
   ## Never in the way
 
     * `report/1` is a non-blocking cast and refused when this process is backed up.
@@ -63,6 +67,9 @@ defmodule UpstatePhoenix.Reporter do
   @max_backoff_s 600
   @disabled_pause_s 600
   @max_mailbox 1_000
+  @max_held 20
+  @max_held_bytes 64 * 1024
+  @no_held %{items: [], bytes: 0, dropped: 0}
   @request_timeout 10_000
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -93,7 +100,7 @@ defmodule UpstatePhoenix.Reporter do
   # one ETS increment. Over the cap the item is still handed over (`:over_cap`) so a repeat of
   # an error that is already waiting can be counted; the reporter drops it otherwise.
   defp admit? do
-    with true <- Config.errors_enabled?(),
+    with true <- Config.errors_capturable?(),
          pid when is_pid(pid) <- Process.whereis(__MODULE__),
          true <- :ets.whereis(@table) != :undefined do
       minute = div(System.os_time(:second), 60)
@@ -164,7 +171,8 @@ defmodule UpstatePhoenix.Reporter do
       last_job_minute: nil,
       last_perf_minute: nil,
       pending: nil,
-      timer: nil
+      timer: nil,
+      held: @no_held
     }
 
     {:ok, state, {:continue, :start}}
@@ -194,24 +202,59 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   def handle_cast({:report, item}, state) do
-    state = enqueue(state, item)
-    if state.size >= @flush_at, do: {:noreply, start_flush(state)}, else: {:noreply, state}
+    cond do
+      Config.errors_enabled?() ->
+        state = enqueue(state, item)
+        if state.size >= @flush_at, do: {:noreply, start_flush(state)}, else: {:noreply, state}
+
+      UpstatePhoenix.Settings.holding?() ->
+        {:noreply, hold_early(state, item)}
+
+      true ->
+        {:noreply, state}
+    end
   end
+
+  # Upstate answered for the first time: what was held is sent, or dropped if the answer is off
+  # or came after the wait.
+  def handle_cast(:answered, %{held: %{items: [_ | _]} = held} = state) do
+    state = %{state | held: @no_held}
+
+    if Config.errors_enabled?() and UpstatePhoenix.Settings.hold_remaining_ms() > 0 do
+      state = %{state | dropped: state.dropped + held.dropped}
+
+      held.items
+      |> Enum.reverse()
+      |> Enum.reduce(state, fn {_key, item}, state -> enqueue(state, item) end)
+      |> start_flush()
+      |> then(&{:noreply, &1})
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_cast(:answered, state), do: {:noreply, %{state | held: @no_held}}
 
   # Over the per-minute cap: count a repeat of an error that is already waiting, drop the rest.
   def handle_cast({:report_over_cap, item}, state) do
+    if not Config.errors_enabled?() and UpstatePhoenix.Settings.holding?(),
+      do: {:noreply, hold_over_cap(state, item)},
+      else: {:noreply, over_cap(state, item)}
+  end
+
+  defp over_cap(state, item) do
     key = coalesce_key(item)
 
     case state.keys do
       %{^key => extra} ->
-        {:noreply, %{state | keys: Map.put(state.keys, key, extra + item_count(item))}}
+        %{state | keys: Map.put(state.keys, key, extra + item_count(item))}
 
       _ ->
         # A repeat of an error held in a failed batch is queued (the held body must not change),
         # so its occurrences are not lost; anything else over the cap is dropped.
         if held?(state.pending, key) or held?(state.in_flight, key),
-          do: {:noreply, enqueue(state, item)},
-          else: {:noreply, %{state | dropped: state.dropped + 1}}
+          do: enqueue(state, item),
+          else: %{state | dropped: state.dropped + 1}
     end
   end
 
@@ -242,6 +285,8 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   @impl true
+  def handle_info(:expire_held, state), do: {:noreply, %{state | held: @no_held}}
+
   def handle_info(:tick, state) do
     state = %{state | timer: nil}
     # Off in Upstate (or the switch turned off): nothing stays queued.
@@ -297,6 +342,43 @@ defmodule UpstatePhoenix.Reporter do
   defp schedule(state) do
     %{state | timer: Process.send_after(self(), :tick, @flush_every)}
   end
+
+  # A repeat of a held error is counted; past either limit a new one is dropped and counted.
+  defp hold_early(%{held: held} = state, item) do
+    key = coalesce_key(item)
+
+    case List.keyfind(held.items, key, 0) do
+      {^key, first} ->
+        counted = put_count(first, item_count(first) + item_count(item))
+        put_in(state.held.items, List.keyreplace(held.items, key, 0, {key, counted}))
+
+      nil ->
+        %{state | held: hold_new(held, key, item)}
+    end
+  rescue
+    _ -> state
+  end
+
+  # The minute limit holds before the answer too: only a repeat of a held error is counted.
+  defp hold_over_cap(%{held: held} = state, item) do
+    if List.keymember?(held.items, coalesce_key(item), 0),
+      do: hold_early(state, item),
+      else: put_in(state.held.dropped, held.dropped + item_count(item))
+  end
+
+  defp hold_new(held, key, item) do
+    bytes = held.bytes + byte_size(UpstatePhoenix.JSON.encode!(item))
+
+    if length(held.items) < @max_held and bytes <= @max_held_bytes do
+      if held.items == [], do: expire_later()
+      %{held | items: [{key, item} | held.items], bytes: bytes}
+    else
+      %{held | dropped: held.dropped + 1}
+    end
+  end
+
+  defp expire_later,
+    do: Process.send_after(self(), :expire_held, UpstatePhoenix.Settings.hold_remaining_ms())
 
   # An error identical to one still waiting only adds to that item's count.
   defp enqueue(state, item) do

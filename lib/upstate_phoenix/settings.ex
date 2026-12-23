@@ -16,7 +16,10 @@ defmodule UpstatePhoenix.Settings do
     * The answer starts as `off`. The first check runs shortly after boot in a supervised task,
       so boot and requests never wait for it; then it repeats every `check_after` seconds
       (plus or minus 10%).
-    * Nothing is captured, queued or sent while the last answer is `off`.
+    * Nothing is sent while the last answer is `off`, and nothing is captured or queued once
+      Upstate has answered `off`.
+    * Until the first answer the reporter holds a few errors in memory (`holding?/0`), for 30
+      seconds after boot at most; `UpstatePhoenix.Reporter` sends or drops them when told.
     * A failed check (transport error, 5xx, 429, an unreadable answer) keeps the last answer
       and retries after 60 seconds, doubling up to `check_after`.
     * 401, 403 and 404 (an older Upstate without this endpoint, or a token it does not know yet)
@@ -38,6 +41,8 @@ defmodule UpstatePhoenix.Settings do
   @retry_base 60
   @rejected_wait 900
   @first_check_ms 2_000
+  # The first check and its request timeout fit inside.
+  @hold_ms 30_000
   @request_timeout 10_000
   @performance_off %{breakdown: false, sampling: :off}
 
@@ -51,6 +56,29 @@ defmodule UpstatePhoenix.Settings do
     end
   rescue
     ArgumentError -> :off
+  end
+
+  @doc """
+  Whether errors are held: Upstate has not answered yet and the wait after boot is not over.
+  """
+  def holding? do
+    case :ets.lookup(@table, :known) do
+      [{:known, false}] -> hold_remaining_ms() > 0
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  @doc false
+  # Milliseconds left of the wait after boot, never below 0.
+  def hold_remaining_ms do
+    case :ets.lookup(@table, :hold_until) do
+      [{:hold_until, at}] -> max(at - System.monotonic_time(:millisecond), 0)
+      _ -> 0
+    end
+  rescue
+    ArgumentError -> 0
   end
 
   @doc """
@@ -115,9 +143,18 @@ defmodule UpstatePhoenix.Settings do
     :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}, {:trace, :off}])
     UpstatePhoenix.Performance.discard()
     UpstatePhoenix.Trace.Steps.clear()
+    answered()
     :ok
   rescue
     ArgumentError -> :ok
+  end
+
+  # The first answer (the mode is published before this): the held errors are sent or dropped.
+  defp answered do
+    if :ets.lookup(@table, :known) != [{:known, true}] do
+      :ets.insert(@table, {:known, true})
+      GenServer.cast(UpstatePhoenix.Reporter, :answered)
+    end
   end
 
   @doc false
@@ -160,7 +197,15 @@ defmodule UpstatePhoenix.Settings do
   @impl true
   def init(_opts) do
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}, {:trace, :off}])
+    hold_ms = Application.get_env(:upstate_phoenix, :settings_hold_ms, @hold_ms)
+
+    :ets.insert(@table, [
+      {:mode, :off},
+      {:performance, @performance_off},
+      {:trace, :off},
+      {:known, false},
+      {:hold_until, System.monotonic_time(:millisecond) + hold_ms}
+    ])
 
     {:ok,
      %{in_flight: nil, timer: nil, failures: 0, check_after: @default_check_after, waiter: nil},
@@ -341,6 +386,8 @@ defmodule UpstatePhoenix.Settings do
           wait = min(@retry_base * Integer.pow(2, min(failures - 1, 10)), state.check_after)
           schedule(%{state | failures: failures}, ms(wait))
       end
+
+    if auto? and outcome != :failed, do: answered()
 
     reply(state)
   end

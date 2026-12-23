@@ -59,6 +59,16 @@ defmodule UpstatePhoenix.Config do
   end
 
   @doc """
+  Whether an error is worth building: reporting is on, or (auto, just after boot) Upstate has
+  not answered yet and the reporter holds it until it does. Nothing held is sent unless the
+  answer is on.
+  """
+  def errors_capturable? do
+    errors_enabled?() or
+      (errors_mode() == :auto and not is_nil(token()) and UpstatePhoenix.Settings.holding?())
+  end
+
+  @doc """
   Whether performance detail may be collected: not switched off with
   `config :upstate_phoenix, performance: false` or `UPSTATE_PERFORMANCE=0`/`false`, and a health
   token is present. Upstate's per-environment answer still decides whether it is on.

@@ -86,6 +86,8 @@ Off until you turn it on in Upstate. Your app captures, queues and sends nothing
 
 Within about five minutes your app starts sending. It asks Upstate in the background (`GET /ingest/v1/app-reports/settings`, with the health token) after boot and then about every five minutes, so turning it off in Upstate stops capture within the same time. Nothing waits on that request.
 
+Just after boot the app does not yet know whether error reporting is on. It holds up to 20 errors (64 KB) in memory, with secrets already masked, and sends them when Upstate says it is on. They are thrown away if it says off, or if there is no answer within 30 seconds. An app that stops during that time loses them, including one that fails to boot.
+
 To keep error reporting off in an app whatever Upstate says, set `config :upstate_phoenix, errors: false` (or `UPSTATE_ERRORS=0`): nothing is captured and the app never asks. `errors: true` (or `UPSTATE_ERRORS=1`) still forces it on, and such an app asks Upstate only for the performance level; Upstate still accepts reports only while Error reporting is on for the environment.
 
 Optional settings:

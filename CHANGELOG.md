@@ -1,3 +1,8 @@
+# 0.13.3
+
+- In an umbrella project, file paths now start with `apps/NAME/`, so links from an error to its source work. Existing error groups stay as they are.
+- Errors from the first seconds after boot are no longer lost. A small number are held in memory until Upstate answers whether error reporting is on, then sent, or thrown away if it is off or unknown after 30 seconds.
+
 # 0.13.2
 
 - Repeated queries (N+1) now say where they run: the first line of your own code, as a path relative to your app and a line number.
