@@ -83,6 +83,15 @@ defmodule UpstatePhoenix.Config do
   end
 
   @doc """
+  Whether request numbers may be sent: not switched off with `config :upstate_phoenix,
+  requests: false` or `UPSTATE_REQUESTS=0`/`false`. Upstate's answer still decides.
+  """
+  def requests_allowed? do
+    Application.get_env(:upstate_phoenix, :requests) != false and
+      String.downcase(String.trim(System.get_env("UPSTATE_REQUESTS") || "")) not in ["0", "false"]
+  end
+
+  @doc """
   Whether request tracing may run: not switched off with `config :upstate_phoenix, trace: false`
   or `UPSTATE_TRACE=0`/`false`, and a health token is present. Upstate's answer still decides.
   """

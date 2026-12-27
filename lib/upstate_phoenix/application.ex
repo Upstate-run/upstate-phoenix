@@ -8,6 +8,7 @@ defmodule UpstatePhoenix.Application do
       [
         UpstatePhoenix.Performance,
         UpstatePhoenix.Actions,
+        UpstatePhoenix.Requests,
         UpstatePhoenix.JobRuns,
         {Task.Supervisor, name: UpstatePhoenix.TaskSupervisor},
         UpstatePhoenix.Settings,

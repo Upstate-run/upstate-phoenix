@@ -95,6 +95,32 @@ defmodule UpstatePhoenix.Settings do
     ArgumentError -> @performance_off
   end
 
+  @doc """
+  Whether the last answer asks for request numbers (`"requests": true`, sent for environments
+  that nothing else measures). False with an Upstate that does not say.
+  """
+  def requests? do
+    case :ets.lookup(@table, :requests) do
+      [{:requests, asked?}] -> asked?
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  @doc false
+  def requests_from(body) do
+    with {:ok, %{"errors" => errors, "requests" => true}} when errors in ["counts", "details"] <-
+           UpstatePhoenix.JSON.decode(body),
+         true <- Config.requests_allowed?() do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
   @doc false
   # The `performance` part of an answer body (tests). Performance detail is collected only
   # while error reporting is on, because the batch is rejected otherwise.
@@ -140,7 +166,15 @@ defmodule UpstatePhoenix.Settings do
 
   defp do_turn_off do
     bump_trace_generation()
-    :ets.insert(@table, [{:mode, :off}, {:performance, @performance_off}, {:trace, :off}])
+
+    :ets.insert(@table, [
+      {:mode, :off},
+      {:performance, @performance_off},
+      {:trace, :off},
+      {:requests, false}
+    ])
+
+    UpstatePhoenix.Requests.reset()
     UpstatePhoenix.Performance.discard()
     UpstatePhoenix.Trace.Steps.clear()
     answered()
@@ -203,6 +237,7 @@ defmodule UpstatePhoenix.Settings do
       {:mode, :off},
       {:performance, @performance_off},
       {:trace, :off},
+      {:requests, false},
       {:known, false},
       {:hold_until, System.monotonic_time(:millisecond) + hold_ms}
     ])
@@ -363,6 +398,16 @@ defmodule UpstatePhoenix.Settings do
         {:rejected, _} -> :off
         _ -> current_trace()
       end
+
+    requests? =
+      case {outcome, result} do
+        {{:mode, _, _}, {:ok, _status, body}} -> requests_from(body)
+        {:rejected, _} -> false
+        _ -> requests?()
+      end
+
+    :ets.insert(@table, {:requests, requests?})
+    if not requests?, do: UpstatePhoenix.Requests.reset()
 
     if trace == :off and current_trace() != :off, do: bump_trace_generation()
     :ets.insert(@table, {:trace, trace})

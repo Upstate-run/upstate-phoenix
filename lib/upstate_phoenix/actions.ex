@@ -239,12 +239,13 @@ defmodule UpstatePhoenix.Actions do
   # the HTTP request so a frame leaked by a raising pipeline is not mistaken for the outer
   # dispatch of the next request on the same process.
   @doc false
-  def handle_dispatch([:phoenix, :router_dispatch, :start], _measurements, metadata, _config) do
+  def handle_dispatch([:phoenix, :router_dispatch, :start], measurements, metadata, _config) do
     key = request_key(metadata)
 
     case Process.get(@pdict_key) do
       %{key: ^key, depth: depth} = frame ->
-        Process.put(@pdict_key, %{frame | depth: depth + 1})
+        matched = join_route(frame.matched, Map.get(metadata, :route))
+        Process.put(@pdict_key, %{frame | depth: depth + 1, matched: matched})
 
       _ ->
         UpstatePhoenix.Trace.begin_request(metadata)
@@ -254,6 +255,12 @@ defmodule UpstatePhoenix.Actions do
           depth: 1,
           db_us: 0,
           name: nil,
+          route: nil,
+          # Every pattern matched so far, composed. A dispatch that never ends leaves only this.
+          matched: Map.get(metadata, :route),
+          requests_gen: UpstatePhoenix.Requests.generation(),
+          # For a request that dies before the router reports how it ended.
+          started: {metadata, Map.get(measurements, :system_time)},
           error?: false,
           perf: UpstatePhoenix.Performance.new_frame()
         })
@@ -275,7 +282,31 @@ defmodule UpstatePhoenix.Actions do
       ),
       do: finish(d, metadata, exception_error?(metadata))
 
+  # A raise in a router pipeline plug ends the request without a router stop or exception
+  # event; the endpoint still reports the error page it rendered. The frame left behind is
+  # that request's: count it here. Requests that answer normally never come this way.
+  def handle_dispatch([:phoenix, :error_rendered], _measurements, metadata, _config),
+    do: count_unfinished(metadata)
+
   def handle_dispatch(_event, _measurements, _metadata, _config), do: :ok
+
+  defp count_unfinished(%{conn: %Plug.Conn{request_path: path}, status: status}) do
+    with %{started: {%{conn: %Plug.Conn{request_path: ^path}} = dispatched, at}} = frame
+         when is_integer(at) <- Process.get(@pdict_key) do
+      Process.delete(@pdict_key)
+      UpstatePhoenix.Trace.drop_request()
+      native = System.system_time() - at
+      ms = System.convert_time_unit(native, :native, :microsecond) / 1000
+      metadata = Map.delete(dispatched, :route)
+      count_request(metadata, frame.matched, ms, status >= 500, frame.requests_gen)
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp count_unfinished(_metadata), do: :ok
 
   defp request_key(%{conn: %Plug.Conn{} = conn}) do
     :erlang.phash2({elem(conn.adapter, 0), conn.method, conn.request_path, conn.req_headers})
@@ -290,14 +321,17 @@ defmodule UpstatePhoenix.Actions do
         Process.put(@pdict_key, %{
           frame
           | depth: depth - 1,
+            route: join_route(Map.get(metadata, :route), Map.get(frame, :route)),
             name: frame.name || action_name(metadata),
             error?: frame.error? or error?
         })
 
       frame ->
         Process.delete(@pdict_key)
-        frame = frame || %{db_us: 0, name: nil, error?: false}
+        frame = frame || %{db_us: 0, name: nil, route: nil, error?: false}
         ms = System.convert_time_unit(duration, :native, :microsecond) / 1000
+        began = Map.get(frame, :requests_gen)
+        count_request(metadata, Map.get(frame, :route), ms, error? or frame.error?, began)
 
         if name = frame.name || action_name(metadata) do
           record(name, ms, frame.db_us / 1000, error? or frame.error?)
@@ -329,6 +363,21 @@ defmodule UpstatePhoenix.Actions do
   rescue
     _ -> :ok
   end
+
+  # A route forwarded to another router is the forward's pattern followed by the inner one.
+  defp count_request(%{conn: %Plug.Conn{} = conn} = metadata, inner, ms, error?, began) do
+    route = join_route(Map.get(metadata, :route), inner)
+    now = System.os_time(:second)
+    UpstatePhoenix.Requests.record(conn.method, route, conn.request_path, ms, error?, now, began)
+  end
+
+  defp count_request(_metadata, _inner, _ms, _error?, _began), do: :ok
+
+  # The forward's pattern without its glob, then the inner router's.
+  defp join_route(outer, inner) when is_binary(outer) and is_binary(inner),
+    do: String.replace(outer, ~r{/(\*[^/]*)?\z}, "") <> inner
+
+  defp join_route(outer, inner), do: inner || outer
 
   defp response_status(%{conn: %{status: status}}) when is_integer(status), do: status
   defp response_status(_), do: nil
@@ -486,7 +535,8 @@ defmodule UpstatePhoenix.Actions do
       [
         [:phoenix, :router_dispatch, :start],
         [:phoenix, :router_dispatch, :stop],
-        [:phoenix, :router_dispatch, :exception]
+        [:phoenix, :router_dispatch, :exception],
+        [:phoenix, :error_rendered]
       ],
       &__MODULE__.handle_dispatch/4,
       nil

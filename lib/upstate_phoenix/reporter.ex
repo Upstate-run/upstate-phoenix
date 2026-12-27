@@ -322,6 +322,7 @@ defmodule UpstatePhoenix.Reporter do
   defp discard_all(%{in_flight: nil} = state) do
     _ = drained_drops()
     UpstatePhoenix.Trace.Steps.clear()
+    UpstatePhoenix.Requests.reset()
 
     %{
       state
@@ -476,10 +477,10 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   defp resend(%{pending: %{batch: batch, rest: rest}} = state) do
-    batch = without_stale_trace(batch)
+    batch = batch |> without_stale_trace() |> without_stale_requests()
 
     case without_stale_performance(batch) do
-      %{errors: [], job_runs: [], dropped: 0, performance: nil, trace: []} ->
+      %{errors: [], job_runs: [], dropped: 0, performance: nil, trace: [], requests: nil} ->
         %{state | pending: nil}
 
       # Nothing but expired performance detail was waiting: there is nothing left to send.
@@ -512,7 +513,7 @@ defmodule UpstatePhoenix.Reporter do
       batch = %{batch | performance: nil} |> Map.put(:perf_epoch, nil)
 
       if batch.errors == [] and batch.job_runs == [] and batch.dropped == 0 and
-           Map.get(batch, :trace, []) == [],
+           Map.get(batch, :trace, []) == [] and is_nil(Map.get(batch, :requests)),
          do: {:empty, minute},
          else: batch
     end
@@ -527,6 +528,24 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   defp without_stale_trace(batch), do: batch
+
+  # Upstate stopped asking while the batch waited to go out (even if it asks again since):
+  # its numbers are not sent.
+  defp without_stale_requests(%{requests: nil} = batch), do: batch
+
+  defp without_stale_requests(batch) do
+    cond do
+      Map.get(batch, :requests_gen) != UpstatePhoenix.Requests.generation() ->
+        %{batch | requests: nil, request_minute: nil}
+
+      UpstatePhoenix.Requests.enabled?() ->
+        batch
+
+      true ->
+        UpstatePhoenix.Requests.settle(batch.request_minute)
+        %{batch | requests: nil}
+    end
+  end
 
   defp pending_size(nil), do: 0
 
@@ -546,7 +565,41 @@ defmodule UpstatePhoenix.Reporter do
     |> String.downcase()
   end
 
+  # Numbers sent and never answered for before this process started go out again, alone and
+  # under the same batch id, so the server counts them once.
   defp build_and_send(state) do
+    case UpstatePhoenix.Requests.claimed() do
+      nil -> build_new(state)
+      claim -> replay_requests(state, claim)
+    end
+  end
+
+  defp replay_requests(state, {id, section, minute, generation}) do
+    if UpstatePhoenix.Requests.enabled?() do
+      batch = %{
+        id: id,
+        errors: [],
+        job_runs: [],
+        dropped: 0,
+        last_minute: nil,
+        performance: nil,
+        perf_minute: nil,
+        perf_epoch: nil,
+        trace: [],
+        trace_gen: nil,
+        requests: section,
+        request_minute: minute,
+        requests_gen: generation
+      }
+
+      launch_part(state, [batch])
+    else
+      UpstatePhoenix.Requests.settle(minute, generation)
+      build_new(state)
+    end
+  end
+
+  defp build_new(state) do
     {items, queue, size} = take(state.queue, state.size, @max_batch)
     {items, keys} = apply_counts(items, state.keys)
     {job_runs, last_minute} = job_runs(state.last_job_minute)
@@ -554,12 +607,15 @@ defmodule UpstatePhoenix.Reporter do
     perf_epoch = UpstatePhoenix.Performance.epoch()
     {performance, perf_minute} = UpstatePhoenix.Performance.section(state.last_perf_minute)
     dropped = state.dropped + drained_drops()
+    requests_gen = UpstatePhoenix.Requests.generation()
+    {requests, request_minute} = UpstatePhoenix.Requests.section()
     trace_gen = UpstatePhoenix.Trace.generation()
     steps = if UpstatePhoenix.Trace.allowed?(), do: UpstatePhoenix.Trace.Steps.take(), else: []
     # Tracing went off while the steps were taken: they belong to the discarded session.
     steps = if UpstatePhoenix.Trace.generation() == trace_gen, do: steps, else: []
 
-    if items == [] and job_runs == [] and dropped == 0 and is_nil(performance) and steps == [] do
+    if items == [] and job_runs == [] and dropped == 0 and is_nil(performance) and steps == [] and
+         is_nil(requests) do
       state
     else
       batch = %{
@@ -571,7 +627,10 @@ defmodule UpstatePhoenix.Reporter do
         perf_minute: perf_minute,
         perf_epoch: perf_epoch,
         trace: steps,
-        trace_gen: trace_gen
+        trace_gen: trace_gen,
+        requests: requests,
+        request_minute: request_minute,
+        requests_gen: requests_gen
       }
 
       launch(%{state | queue: queue, size: size, keys: keys, dropped: 0}, batch)
@@ -662,7 +721,9 @@ defmodule UpstatePhoenix.Reporter do
         last_minute: nil,
         performance: nil,
         perf_minute: nil,
-        trace: []
+        trace: [],
+        requests: nil,
+        request_minute: nil
     }
 
   defp split_to_fit(batch) do
@@ -690,6 +751,7 @@ defmodule UpstatePhoenix.Reporter do
     }
     |> put_batch_id(Map.get(batch, :id))
     |> put_performance(Map.get(batch, :performance))
+    |> put_requests(Map.get(batch, :requests))
     |> put_trace(Map.get(batch, :trace, []))
     |> put_role(role_for_payload())
     |> Map.put("process", declared_role())
@@ -697,6 +759,9 @@ defmodule UpstatePhoenix.Reporter do
 
   defp put_performance(map, nil), do: map
   defp put_performance(map, section), do: Map.put(map, "performance", section)
+
+  defp put_requests(map, nil), do: map
+  defp put_requests(map, section), do: Map.put(map, "requests", section)
 
   defp put_trace(map, []), do: map
   defp put_trace(map, steps), do: Map.put(map, "trace", %{"schema" => 1, "steps" => steps})
@@ -897,6 +962,7 @@ defmodule UpstatePhoenix.Reporter do
 
   defp apply_outcome(state, flight, {status, action}) do
     now = System.monotonic_time(:second)
+    settle_requests(flight, action)
 
     case action do
       :done ->
@@ -971,6 +1037,25 @@ defmodule UpstatePhoenix.Reporter do
     end
   end
 
+  # Request numbers keep their cursor beside their counters, which outlive this process.
+  # A batch that is delivered or deliberately dropped is done with; a retried one is not.
+  defp settle_requests(%{batch: batch}, action) do
+    settled? =
+      case action do
+        {:retry, _} -> false
+        :stop -> false
+        :split -> length(batch.errors) <= 1
+        _done_drop_or_pause -> true
+      end
+
+    if settled? do
+      UpstatePhoenix.Requests.settle(
+        Map.get(batch, :request_minute),
+        Map.get(batch, :requests_gen)
+      )
+    end
+  end
+
   # A retry keeps the failed batch (and the split parts behind it) untouched, so the next
   # attempt resends the same body under the same batch id. The job-run cursor did not move.
   # Errors reported meanwhile queue up behind it, bounded as always.
@@ -996,7 +1081,18 @@ defmodule UpstatePhoenix.Reporter do
   defp next_part(state, _flight, _outcome), do: state
 
   defp start_task(batch, rest) do
+    # Also covers a part sent after a split, which never waited for a retry.
+    batch = without_stale_requests(batch)
     request = prepare(batch)
+
+    if batch.requests do
+      UpstatePhoenix.Requests.claim(
+        batch.id,
+        batch.requests,
+        batch.request_minute,
+        batch.requests_gen
+      )
+    end
 
     task =
       Task.Supervisor.async_nolink(UpstatePhoenix.TaskSupervisor, fn -> transmit(request) end)
