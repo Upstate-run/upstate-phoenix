@@ -632,6 +632,11 @@ defmodule UpstatePhoenix.Reporter do
   end
 
   @doc false
+  # What this process is, the same on every check and report: the configured role, else "web"
+  # once it has served a request, else nothing. The payload's `role` may be inferred; this not.
+  def declared_role, do: role() || if(Actions.served?(), do: "web")
+
+  @doc false
   def role do
     case Application.get_env(:upstate_phoenix, :role) || System.get_env("UPSTATE_ROLE") do
       role when is_binary(role) and role != "" ->
@@ -687,6 +692,7 @@ defmodule UpstatePhoenix.Reporter do
     |> put_performance(Map.get(batch, :performance))
     |> put_trace(Map.get(batch, :trace, []))
     |> put_role(role_for_payload())
+    |> Map.put("process", declared_role())
   end
 
   defp put_performance(map, nil), do: map

@@ -70,6 +70,7 @@ defmodule UpstatePhoenix.Actions do
 
   # A row is {{minute, name}, count, errors, total_us, db_us, bucket_0 .. bucket_11}.
   # update_counter positions are 1-based.
+  @served {__MODULE__, :served}
   @count 2
   @errors 3
   @total 4
@@ -77,6 +78,13 @@ defmodule UpstatePhoenix.Actions do
   @first_bucket 6
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc false
+  # Whether this node has served a request since it started.
+  def served?, do: :persistent_term.get(@served, false)
+
+  @doc false
+  def forget_served, do: :persistent_term.erase(@served)
 
   @doc "Upper bounds (ms) of the first 11 duration buckets; the 12th is unbounded."
   def buckets_ms, do: @buckets_ms
@@ -86,6 +94,7 @@ defmodule UpstatePhoenix.Actions do
 
   @doc "Records one request. Never raises."
   def record(name, duration_ms, db_ms, error?, now \\ System.os_time(:second)) do
+    unless served?(), do: :persistent_term.put(@served, true)
     minute = div(now, 60)
     name = clean_name(name)
 

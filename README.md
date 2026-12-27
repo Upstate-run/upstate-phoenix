@@ -97,7 +97,7 @@ Optional settings:
 config :upstate_phoenix,
   otp_app: :my_app,                 # marks your own stack frames as in-app
   filter_parameters: ["ssn", "iban"], # added to config :phoenix, :filter_parameters
-  role: "job"                       # optional: "web" or "job"; a "job" node also sends its job runs
+  role: "job"                       # optional: "web" or "job"; a "job" node also sends its job runs. Set it on workers
   # url: "https://upstate.cloud"    # default
 ```
 

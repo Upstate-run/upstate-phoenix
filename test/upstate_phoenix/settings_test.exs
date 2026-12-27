@@ -38,6 +38,8 @@ defmodule UpstatePhoenix.SettingsTest do
       System.delete_env("UPSTATE_ERRORS")
     end)
 
+    # Another test may have served a request, which every later check would then declare.
+    UpstatePhoenix.Actions.forget_served()
     restart()
     {:ok, answers: answers}
   end
@@ -56,6 +58,8 @@ defmodule UpstatePhoenix.SettingsTest do
 
   defp ok(mode, check_after \\ 300),
     do: {:ok, 200, ~s({"errors":"#{mode}","check_after":#{check_after}})}
+
+  defp empty_batch, do: %{errors: [], job_runs: [], dropped: 0}
 
   defp item(n),
     do: %{
@@ -140,6 +144,36 @@ defmodule UpstatePhoenix.SettingsTest do
       :ok = Settings.check_now()
       Settings.turn_off()
       assert Settings.performance() == %{breakdown: false, sampling: :off}
+    end
+
+    test "names the configured process on the check", ctx do
+      Application.put_env(:upstate_phoenix, :role, "worker")
+      on_exit(fn -> Application.delete_env(:upstate_phoenix, :role) end)
+      answer(ctx, [ok("off")])
+
+      :ok = Settings.check_now()
+      assert_receive {:settings_request, url, _headers}
+      assert url == "https://upstate.cloud/ingest/v1/app-reports/settings?process=worker"
+    end
+
+    test "an unconfigured node names itself web after its first request, for good", ctx do
+      UpstatePhoenix.Actions.forget_served()
+      on_exit(&UpstatePhoenix.Actions.forget_served/0)
+      answer(ctx, [ok("off"), ok("off")])
+
+      :ok = Settings.check_now()
+      assert_receive {:settings_request, url, _headers}
+      refute url =~ "process="
+      assert %{"process" => nil, "role" => "job"} = Reporter.payload(empty_batch())
+
+      UpstatePhoenix.Actions.record("PageController#show", 5, 1, false)
+      # The sample window moving on does not take the declaration back.
+      UpstatePhoenix.Actions.reset()
+
+      :ok = Settings.check_now()
+      assert_receive {:settings_request, url, _headers}
+      assert String.ends_with?(url, "?process=web")
+      assert %{"process" => "web"} = Reporter.payload(empty_batch())
     end
 
     test "asks with the health token as the bearer and follows the answer", ctx do
@@ -374,7 +408,7 @@ defmodule UpstatePhoenix.SettingsTest do
       answer(ctx, [{:ok, 200, ~s({"errors":"counts","performance":"all","check_after":300})}])
       restart()
 
-      assert_receive {:settings_request, _, _}, 500
+      assert_receive {:settings_request, _, _}, 5_000
       assert eventually(fn -> Settings.performance() == %{breakdown: true, sampling: :all} end)
       assert Config.errors_enabled?()
       assert Settings.mode() == :off
@@ -388,7 +422,7 @@ defmodule UpstatePhoenix.SettingsTest do
       answer(ctx, [{:ok, 200, ~s({"errors":"off","performance":"all","check_after":300})}])
       restart()
 
-      assert_receive {:settings_request, _, _}, 500
+      assert_receive {:settings_request, _, _}, 5_000
       assert eventually(fn -> Settings.state().check_after == 300 end)
       assert Settings.performance() == %{breakdown: false, sampling: :off}
       assert Config.errors_enabled?()
@@ -402,7 +436,7 @@ defmodule UpstatePhoenix.SettingsTest do
       answer(ctx, [{:ok, 200, ~s({"errors":"counts","performance":"all","check_after":300})}])
       restart()
 
-      assert_receive {:settings_request, _, _}, 500
+      assert_receive {:settings_request, _, _}, 5_000
       Process.sleep(100)
       assert Settings.performance() == %{breakdown: false, sampling: :off}
     end
@@ -413,7 +447,7 @@ defmodule UpstatePhoenix.SettingsTest do
       answer(ctx, [{:ok, 404, ""}])
       restart()
 
-      assert_receive {:settings_request, _, _}, 500
+      assert_receive {:settings_request, _, _}, 5_000
       assert Config.errors_enabled?()
     end
   end

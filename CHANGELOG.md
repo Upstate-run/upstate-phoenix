@@ -1,3 +1,7 @@
+# 0.13.4
+
+- Upstate is told which process is reporting (web, worker), so an app without containers counts one component for each. A node is `web` once it has served a request. Set `role` or `UPSTATE_ROLE` on workers; a worker without one is not counted.
+
 # 0.13.3
 
 - In an umbrella project, file paths now start with `apps/NAME/`, so links from an error to its source work. Existing error groups stay as they are.

@@ -278,7 +278,7 @@ defmodule UpstatePhoenix.Settings do
 
       true ->
         request = %{
-          url: Config.settings_url(),
+          url: Config.settings_url() <> process_query(),
           headers: [
             {~c"authorization", String.to_charlist("Bearer " <> Config.token())},
             {~c"accept", ~c"application/json"},
@@ -294,6 +294,13 @@ defmodule UpstatePhoenix.Settings do
     end
   rescue
     _ -> finish(%{state | in_flight: nil}, {:error, :start})
+  end
+
+  defp process_query do
+    case UpstatePhoenix.Reporter.declared_role() do
+      nil -> ""
+      role -> "?" <> URI.encode_query(process: role)
+    end
   end
 
   defp reply(%{waiter: nil} = state), do: state

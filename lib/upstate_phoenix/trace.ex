@@ -519,7 +519,7 @@ defmodule UpstatePhoenix.Trace do
   # Called when an Oban job starts.
   def begin_job(job) when is_map(job) do
     case Process.get(@key) do
-      %{} = enclosing ->
+      %{} ->
         # Run inline inside a request or job: it belongs to that trace, and a forced worker
         # raises it.
         Process.put(@nested, Process.get(@nested, 0) + 1)
