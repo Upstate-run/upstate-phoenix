@@ -243,14 +243,22 @@ defmodule UpstatePhoenix.Settings do
     ])
 
     {:ok,
-     %{in_flight: nil, timer: nil, failures: 0, check_after: @default_check_after, waiter: nil},
-     {:continue, :start}}
+     %{
+       in_flight: nil,
+       timer: nil,
+       failures: 0,
+       check_after: @default_check_after,
+       waiter: nil,
+       # When a node too young to name itself checks again. Fixed before the first request
+       # and kept until a check starts with the node old enough.
+       early_at: nil
+     }, {:continue, :start}}
   end
 
   @impl true
   def handle_continue(:start, state) do
     if Config.errors_mode() != :off and not is_nil(Config.token()) do
-      {:noreply, schedule(state, first_check_ms())}
+      {:noreply, schedule(%{state | early_at: early_deadline()}, first_check_ms())}
     else
       {:noreply, state}
     end
@@ -318,9 +326,16 @@ defmodule UpstatePhoenix.Settings do
             {~c"authorization", String.to_charlist("Bearer " <> Config.token())},
             {~c"accept", ~c"application/json"},
             {~c"user-agent", String.to_charlist("upstate-phoenix/" <> UpstatePhoenix.version())}
+            | UpstatePhoenix.Running.headers()
           ],
           transport: transport()
         }
+
+        # A node old enough to be named by this check needs no early one.
+        state =
+          if UpstatePhoenix.Running.early_check_ms() == 0,
+            do: %{state | early_at: nil},
+            else: state
 
         task =
           Task.Supervisor.async_nolink(UpstatePhoenix.TaskSupervisor, fn -> transmit(request) end)
@@ -332,7 +347,7 @@ defmodule UpstatePhoenix.Settings do
   end
 
   defp process_query do
-    case UpstatePhoenix.Reporter.declared_role() do
+    case UpstatePhoenix.Running.process() do
       nil -> ""
       role -> "?" <> URI.encode_query(process: role)
     end
@@ -427,7 +442,8 @@ defmodule UpstatePhoenix.Settings do
       case outcome do
         {:mode, mode, check_after} ->
           if auto?, do: :ets.insert(@table, {:mode, mode})
-          schedule(%{state | failures: 0, check_after: check_after}, ms(check_after))
+          wait = next_check(state.early_at, ms(check_after))
+          schedule(%{state | failures: 0, check_after: check_after}, wait)
 
         :rejected ->
           if auto?, do: :ets.insert(@table, {:mode, :off})
@@ -443,6 +459,19 @@ defmodule UpstatePhoenix.Settings do
 
     reply(state)
   end
+
+  defp early_deadline do
+    case UpstatePhoenix.Running.early_check_ms() do
+      0 -> nil
+      wait -> System.monotonic_time(:millisecond) + wait
+    end
+  end
+
+  # `wait`, cut short where the early check comes first.
+  defp next_check(nil, wait), do: wait
+
+  defp next_check(early_at, wait),
+    do: min(wait, max(early_at - System.monotonic_time(:millisecond), 0))
 
   # Everything collected before tracing went off is stale from now on.
   defp bump_trace_generation, do: :ets.update_counter(@table, :trace_gen, 1, {:trace_gen, 0})

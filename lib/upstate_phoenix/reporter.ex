@@ -754,7 +754,8 @@ defmodule UpstatePhoenix.Reporter do
     |> put_requests(Map.get(batch, :requests))
     |> put_trace(Map.get(batch, :trace, []))
     |> put_role(role_for_payload())
-    |> Map.put("process", declared_role())
+    # What Upstate counts as part of the app, by the same rule as the settings check.
+    |> Map.put("process", UpstatePhoenix.Running.process())
   end
 
   defp put_performance(map, nil), do: map
@@ -824,7 +825,8 @@ defmodule UpstatePhoenix.Reporter do
   @doc false
   def version_env, do: ~w(UPSTATE_REVISION APP_VERSION KAMAL_VERSION REVISION)
 
-  defp app_version do
+  @doc false
+  def app_version do
     version =
       version_env()
       |> Enum.map(&String.trim(System.get_env(&1) || ""))

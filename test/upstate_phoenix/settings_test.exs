@@ -31,7 +31,8 @@ defmodule UpstatePhoenix.SettingsTest do
             :token,
             :settings_transport,
             :reports_transport,
-            :settings_first_check_ms
+            :settings_first_check_ms,
+            :identity_after_ms
           ],
           do: Application.delete_env(:upstate_phoenix, key)
 
@@ -40,6 +41,8 @@ defmodule UpstatePhoenix.SettingsTest do
 
     # Another test may have served a request, which every later check would then declare.
     UpstatePhoenix.Actions.forget_served()
+    # A node names itself only after a minute; these tests are about which name.
+    Application.put_env(:upstate_phoenix, :identity_after_ms, 0)
     restart()
     {:ok, answers: answers}
   end
@@ -154,6 +157,36 @@ defmodule UpstatePhoenix.SettingsTest do
       :ok = Settings.check_now()
       assert_receive {:settings_request, url, _headers}
       assert url == "https://upstate.cloud/ingest/v1/app-reports/settings?process=worker"
+    end
+
+    test "a young node or a release eval command names no process, whatever its role", ctx do
+      Application.put_env(:upstate_phoenix, :role, "migration")
+
+      on_exit(fn ->
+        Application.delete_env(:upstate_phoenix, :role)
+        System.delete_env("RELEASE_COMMAND")
+      end)
+
+      answer(ctx, [ok("off"), ok("off"), ok("off")])
+
+      {age, _} = :erlang.statistics(:wall_clock)
+      Application.put_env(:upstate_phoenix, :identity_after_ms, age + 60_000)
+      :ok = Settings.check_now()
+      assert_receive {:settings_request, url, _headers}
+      refute url =~ "process="
+
+      Application.put_env(:upstate_phoenix, :identity_after_ms, 0)
+      System.put_env("RELEASE_COMMAND", "eval")
+      :ok = Settings.check_now()
+      assert_receive {:settings_request, url, _headers}
+      refute url =~ "process="
+      # Its errors are still attributed, and count no process.
+      assert %{"process" => nil, "role" => "migration"} = Reporter.payload(empty_batch())
+
+      System.put_env("RELEASE_COMMAND", "start")
+      :ok = Settings.check_now()
+      assert_receive {:settings_request, url, _headers}
+      assert String.ends_with?(url, "?process=migration")
     end
 
     test "an unconfigured node names itself web after its first request, for good", ctx do

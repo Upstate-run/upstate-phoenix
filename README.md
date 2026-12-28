@@ -10,6 +10,7 @@ It is the Phoenix counterpart of the [`upstate-rails`](https://github.com/Upstat
 
 - App version (the first set of `UPSTATE_REVISION`, `APP_VERSION`, `KAMAL_VERSION`, `REVISION`, else `unknown`), Phoenix, Elixir and OTP versions, the environment (`prod`), and when the VM booted.
 - The reporter name and version (`upstate_phoenix`, `0.7.0`).
+- With every settings check, about every five minutes and even when Error reporting is off: the process type, the app version and when the VM booted. Upstate uses them to confirm a deploy. A node sends them once it has run for a minute, if it has a `role` or has served a request. A release command such as `eval` sends none.
 - Whether every configured Ecto repo answers, and whether any of them has migrations that have not run.
 - Database health for the first repo (PostgreSQL only): its size in bytes (`pg_database_size`, this database only, not WAL or other databases), connections in use and `max_connections`, the oldest open transaction's age and the number of sessions idle in transaction (as visible to the app's role), `age(datfrozenxid)` (wraparound headroom), replication lag where this connection can see it, and the 5 largest tables with their total size and estimated live and dead rows. Table names are sent; row data never is.
 - BEAM runtime: run queue length, schedulers online, scheduler utilization (0 to 1, the average since the previous report; `null` on the first report after boot), total memory in bytes, and process count and limit. Numbers only.
@@ -80,7 +81,7 @@ config :upstate_phoenix,
 
 ## Error reporting (opt-in)
 
-Off until you turn it on in Upstate. Your app captures, queues and sends nothing while Error reporting is off in Upstate. To use it:
+Off until you turn it on in Upstate. Your app captures, queues and sends no errors while Error reporting is off in Upstate. To use it:
 
 1. Upgrade to `upstate_phoenix` 0.9.1 or later and set `UPSTATE_HEALTH_TOKEN`.
 2. In Upstate, turn on **Error reporting** for the environment (project Settings, owner or admin).

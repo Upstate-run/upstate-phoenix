@@ -109,7 +109,8 @@ defmodule UpstatePhoenix.Health do
   end
 
   # When this VM started, computed once from its wall-clock uptime.
-  defp booted_at do
+  @doc false
+  def booted_at do
     case :persistent_term.get({__MODULE__, :booted_at}, nil) do
       nil ->
         {uptime_ms, _} = :erlang.statistics(:wall_clock)
