@@ -40,7 +40,9 @@ defmodule UpstatePhoenix.SettingsTest do
     end)
 
     # Another test may have served a request, which every later check would then declare.
+    # Its rows go too: once their minute closes, they make the inferred role "web".
     UpstatePhoenix.Actions.forget_served()
+    UpstatePhoenix.Actions.reset()
     # A node names itself only after a minute; these tests are about which name.
     Application.put_env(:upstate_phoenix, :identity_after_ms, 0)
     restart()

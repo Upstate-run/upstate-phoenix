@@ -23,6 +23,13 @@ defmodule UpstatePhoenix.Errors do
       `job` error with the worker module and the wait before the run. Never job arguments, meta
       or the queue name.
 
+  ## Retries
+
+  A job error also carries `run_id` (`oban-<id>`, with the prefix when it is not `public`),
+  `attempt` and `max_attempts`. A run that errored earlier (`job.errors` is not empty, so a
+  snooze does not count) and now succeeds is reported as `recovered`; a run Oban discards is
+  reported as `gave_up`. When the next attempt is due is not sent: Oban does not say.
+
   ## What is captured
 
   The exception class, the scrubbed message (at most 1,024 bytes), up to 40 stack frames
@@ -36,6 +43,9 @@ defmodule UpstatePhoenix.Errors do
   """
 
   alias UpstatePhoenix.{Reporter, Scrubber}
+
+  # Oban is optional in the host app.
+  @compile {:no_warn_undefined, Oban.Worker}
 
   @max_frames 40
   @max_path 200
@@ -153,7 +163,7 @@ defmodule UpstatePhoenix.Errors do
       kind = Map.get(metadata, :kind, :error)
       reason = Map.get(metadata, :reason) || Map.get(metadata, :error)
       stacktrace = Map.get(metadata, :stacktrace, [])
-      report_job(job, measurements, kind, reason, stacktrace)
+      report_job(metadata, job, measurements, kind, reason, stacktrace)
     end
 
     :ok
@@ -169,7 +179,8 @@ defmodule UpstatePhoenix.Errors do
       when state in [:failure, :discard] do
     if UpstatePhoenix.Config.errors_capturable?() do
       reason = Map.get(metadata, :error) || Map.get(metadata, :reason) || state
-      report_job(job, measurements, :error, reason, Map.get(metadata, :stacktrace, []))
+      stacktrace = Map.get(metadata, :stacktrace, [])
+      report_job(metadata, job, measurements, :error, reason, stacktrace)
     end
 
     :ok
@@ -179,9 +190,50 @@ defmodule UpstatePhoenix.Errors do
     _, _ -> :ok
   end
 
+  # A run with recorded errors that now succeeds. A first-time success does not match.
+  def handle_oban([:oban, :job, :stop], _, %{job: %{errors: [_ | _]} = job} = metadata, _)
+      when metadata.state == :success do
+    if UpstatePhoenix.Config.errors_capturable?(), do: report_outcome(metadata, job, "recovered")
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
   def handle_oban(_event, _measurements, _metadata, _config), do: :ok
 
-  defp report_job(job, measurements, kind, reason, stacktrace) do
+  defp report_outcome(metadata, job, outcome) do
+    with id when is_binary(id) <- run_id(metadata, job),
+         attempt when is_integer(attempt) and attempt > 0 <- Map.get(job, :attempt) do
+      Reporter.job_outcome(%{
+        "run_id" => id,
+        "outcome" => outcome,
+        "attempt" => attempt,
+        "at" => timestamp(nil)
+      })
+    end
+  end
+
+  # The same form as a recurring run's. Another Oban prefix has its own job ids.
+  defp run_id(metadata, %{id: id}) when is_integer(id) do
+    case metadata do
+      %{conf: %{prefix: prefix}} when is_binary(prefix) and prefix != "public" ->
+        if Regex.match?(~r/\A[A-Za-z0-9._\-]{1,60}\z/, prefix),
+          do: "oban-#{prefix}:#{id}",
+          else: nil
+
+      _ ->
+        "oban-#{id}"
+    end
+  end
+
+  defp run_id(_metadata, _job), do: nil
+
+  defp gave_up?(%{state: state}), do: state in [:discard, :exhausted]
+  defp gave_up?(_), do: false
+
+  defp report_job(metadata, job, measurements, kind, reason, stacktrace) do
     {kind, reason, stacktrace} = job |> unsaved_error({kind, reason, stacktrace}) |> unwrap3()
     worker = worker_name(job)
     apps = app_candidates(worker_module(job), nil)
@@ -190,8 +242,23 @@ defmodule UpstatePhoenix.Errors do
       %{"worker" => worker}
       |> put_if("queue_wait_ms", queue_wait_ms(measurements))
       |> put_if("request_id", UpstatePhoenix.Trace.job_request_id(job))
+      |> Map.merge(run_context(metadata, job))
 
     Reporter.report(build(:job, kind, reason, stacktrace, apps, context))
+    # After the error it answers, so it is never sent ahead of it.
+    if gave_up?(metadata), do: report_outcome(metadata, job, "gave_up")
+  end
+
+  defp run_context(metadata, job) do
+    case run_id(metadata, job) do
+      nil ->
+        %{}
+
+      id ->
+        %{"run_id" => id}
+        |> put_if("attempt", Map.get(job, :attempt))
+        |> put_if("max_attempts", Map.get(job, :max_attempts))
+    end
   end
 
   # A `forward`ed router dispatches (and so raises through) once per layer. The innermost

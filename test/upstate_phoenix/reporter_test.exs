@@ -258,6 +258,94 @@ defmodule UpstatePhoenix.ReporterTest do
     refute Enum.any?(errors, &(&1["class"] == "E1001"))
   end
 
+  defp job_item(run_id),
+    do:
+      Map.merge(item(1), %{
+        "kind" => "job",
+        "context" => %{"worker" => "W", "run_id" => run_id, "attempt" => 1}
+      })
+
+  # Everything is queued before the reporter sees a reply to its first request.
+  defp at_once(fun) do
+    :sys.suspend(Reporter)
+    fun.()
+    :sys.resume(Reporter)
+  end
+
+  defp sent_bodies do
+    Reporter.flush()
+
+    receive do
+      {:request, _, _, json} -> [elem(UpstatePhoenix.JSON.decode(json), 1) | sent_bodies()]
+    after
+      200 -> []
+    end
+  end
+
+  test "errors of different job runs stay apart, and fold without the run over the cap" do
+    at_once(fn ->
+      for n <- 1..197, do: Reporter.report(item(n + 100))
+      Reporter.report(job_item("oban-1"))
+      Reporter.report(job_item("oban-2"))
+      Reporter.report(job_item("oban-2"))
+      for n <- 3..5, do: Reporter.report(job_item("oban-#{n}"))
+    end)
+
+    jobs = sent_bodies() |> Enum.flat_map(& &1["errors"]) |> Enum.filter(&(&1["kind"] == "job"))
+
+    assert [{"oban-1", 1}, {"oban-2", 2}, {nil, 3}] =
+             Enum.map(jobs, &{&1["context"]["run_id"], &1["count"] || 1})
+  end
+
+  test "outcomes go at most 100 to a request, the overflow counted", _ctx do
+    for n <- 1..600,
+        do: Reporter.job_outcome(%{"run_id" => "oban-#{n}", "outcome" => "recovered"})
+
+    Reporter.flush()
+    assert_receive {:request, _, _, json}
+    {:ok, body} = UpstatePhoenix.JSON.decode(json)
+    assert length(body["job_outcomes"]) == 100
+    assert hd(body["job_outcomes"])["run_id"] == "oban-101"
+    assert body["dropped"]["job_outcomes"] == 100
+  end
+
+  test "an outcome is not sent ahead of errors still queued" do
+    at_once(fn ->
+      for n <- 1..180, do: Reporter.report(item(n))
+      Reporter.job_outcome(%{"run_id" => "oban-1", "outcome" => "gave_up"})
+    end)
+
+    bodies = sent_bodies()
+    assert Enum.sum(Enum.map(bodies, &length(&1["errors"]))) == 180
+    with_outcomes = Enum.map(bodies, &Map.has_key?(&1, "job_outcomes"))
+    assert List.last(with_outcomes)
+    assert Enum.count(with_outcomes, & &1) == 1
+  end
+
+  test "an outcome does not wait for errors queued after it" do
+    at_once(fn ->
+      for n <- 1..50, do: Reporter.report(item(n))
+      for n <- 51..80, do: Reporter.report(item(n))
+      Reporter.job_outcome(%{"run_id" => "oban-1", "outcome" => "gave_up"})
+      for n <- 81..190, do: Reporter.report(item(n))
+    end)
+
+    assert [false, true, false] = Enum.map(sent_bodies(), &Map.has_key?(&1, "job_outcomes"))
+  end
+
+  test "run bases stay bounded while nothing is sent" do
+    Application.put_env(:upstate_phoenix, :reports_transport, fn _, _, _ -> {:error, :timeout} end)
+
+    :ok = Reporter.flush()
+
+    for n <- 1..1_500 do
+      item = Map.put(job_item("oban-#{n}"), "message", "m#{n}")
+      send(Reporter, {:"$gen_cast", {:report, item}})
+    end
+
+    assert map_size(:sys.get_state(Reporter).run_bases) <= 500
+  end
+
   test "repeats from another hour stay separate items" do
     Reporter.report(frames_item(1))
     Reporter.report(Map.put(frames_item(1), "at", "2026-12-03T11:00:00Z"))

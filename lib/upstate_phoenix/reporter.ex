@@ -18,6 +18,11 @@ defmodule UpstatePhoenix.Reporter do
     * Past 200 items per minute per VM a repeat of an error already waiting is still counted
       (its `count` grows); only a new error over the cap is counted in `dropped.errors`.
     * The unsent queue holds at most 500 items; the oldest are dropped and counted.
+    * Errors of different job runs keep their `run_id`, so they are folded only when they are the
+      same run; over the per-minute cap they are folded without it.
+    * Job outcomes (`job_outcomes`: a failed run that later `recovered` or `gave_up`) queue apart,
+      at most 500, 100 per request, the oldest dropped and counted in `dropped.job_outcomes`.
+      They go out once the errors queued before them have.
     * The HTTP request runs in a `Task` under `UpstatePhoenix.TaskSupervisor`, one at a time,
       with a 10 second timeout, so a slow Upstate never stalls the app.
     * Nothing raises into the host. Failures are logged without payloads or the token.
@@ -69,7 +74,14 @@ defmodule UpstatePhoenix.Reporter do
   @max_mailbox 1_000
   @max_held 20
   @max_held_bytes 64 * 1024
-  @no_held %{items: [], bytes: 0, dropped: 0}
+  @no_held %{
+    items: [],
+    bytes: 0,
+    dropped: 0,
+    outcomes: :queue.new(),
+    outcome_count: 0,
+    outcomes_dropped: 0
+  }
   @request_timeout 10_000
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -80,6 +92,21 @@ defmodule UpstatePhoenix.Reporter do
       :ok -> GenServer.cast(__MODULE__, {:report, item})
       :over_cap -> GenServer.cast(__MODULE__, {:report_over_cap, item})
       :refused -> :ok
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @doc "Queues what became of a failed job run (a wire map). Never blocks, never raises."
+  def job_outcome(item) when is_map(item) do
+    with pid when is_pid(pid) <- Process.whereis(__MODULE__),
+         {:message_queue_len, backlog} when backlog < @max_mailbox <-
+           Process.info(pid, :message_queue_len) do
+      GenServer.cast(pid, {:job_outcome, item})
     end
 
     :ok
@@ -163,6 +190,11 @@ defmodule UpstatePhoenix.Reporter do
       queue: :queue.new(),
       size: 0,
       keys: %{},
+      run_bases: %{},
+      appended: 0,
+      outcomes: :queue.new(),
+      outcome_count: 0,
+      outcomes_dropped: 0,
       dropped: 0,
       in_flight: nil,
       failures: 0,
@@ -215,25 +247,40 @@ defmodule UpstatePhoenix.Reporter do
     end
   end
 
+  def handle_cast({:job_outcome, _item}, %{stopped: true} = state), do: {:noreply, state}
+
+  def handle_cast({:job_outcome, item}, state) do
+    cond do
+      # With how many errors had been queued: it goes once those have left the queue.
+      Config.errors_enabled?() -> {:noreply, queue_outcome(state, {state.appended, item})}
+      UpstatePhoenix.Settings.holding?() -> {:noreply, hold_outcome(state, item)}
+      true -> {:noreply, state}
+    end
+  end
+
   # Upstate answered for the first time: what was held is sent, or dropped if the answer is off
   # or came after the wait.
-  def handle_cast(:answered, %{held: %{items: [_ | _]} = held} = state) do
+  def handle_cast(:answered, %{held: held} = state) do
     state = %{state | held: @no_held}
 
     if Config.errors_enabled?() and UpstatePhoenix.Settings.hold_remaining_ms() > 0 do
       state = %{state | dropped: state.dropped + held.dropped}
 
-      held.items
-      |> Enum.reverse()
-      |> Enum.reduce(state, fn {_key, item}, state -> enqueue(state, item) end)
+      state =
+        held.items
+        |> Enum.reverse()
+        |> Enum.reduce(state, fn {_key, item}, state -> enqueue(state, item) end)
+
+      held.outcomes
+      |> :queue.to_list()
+      |> Enum.reduce(state, &queue_outcome(&2, {&2.appended, &1}))
+      |> Map.update!(:outcomes_dropped, &(&1 + held.outcomes_dropped))
       |> start_flush()
       |> then(&{:noreply, &1})
     else
       {:noreply, state}
     end
   end
-
-  def handle_cast(:answered, state), do: {:noreply, %{state | held: @no_held}}
 
   # Over the per-minute cap: count a repeat of an error that is already waiting, drop the rest.
   def handle_cast({:report_over_cap, item}, state) do
@@ -242,7 +289,26 @@ defmodule UpstatePhoenix.Reporter do
       else: {:noreply, over_cap(state, item)}
   end
 
+  # Before the first answer an outcome waits with the held errors and goes, or not, with them.
+  defp hold_outcome(%{held: held} = state, item) do
+    if held.items == [] and held.outcome_count == 0, do: expire_later()
+    %{state | held: queue_outcome(held, item)}
+  end
+
+  # `state` is the reporter's state, or what it holds before the first answer.
+  defp queue_outcome(state, item) do
+    outcomes = :queue.in(item, state.outcomes)
+
+    if state.outcome_count >= @max_queue do
+      %{state | outcomes: :queue.drop(outcomes), outcomes_dropped: state.outcomes_dropped + 1}
+    else
+      %{state | outcomes: outcomes, outcome_count: state.outcome_count + 1}
+    end
+  end
+
+  # Over the cap a job error gives up its run, so that it can be counted with its likes.
   defp over_cap(state, item) do
+    item = without_run(item)
     key = coalesce_key(item)
 
     case state.keys do
@@ -252,17 +318,46 @@ defmodule UpstatePhoenix.Reporter do
       _ ->
         # A repeat of an error held in a failed batch is queued (the held body must not change),
         # so its occurrences are not lost; anything else over the cap is dropped.
-        if held?(state.pending, key) or held?(state.in_flight, key),
-          do: enqueue(state, item),
-          else: %{state | dropped: state.dropped + 1}
+        if queued_run?(state, key) or held?(state.pending, key) or
+             held?(state.in_flight, key),
+           do: enqueue(state, item),
+           else: %{state | dropped: state.dropped + 1}
+    end
+  end
+
+  # Errors that have left the queue. It is first in, first out, so the nth one queued is still
+  # in it while n is above this.
+  defp errors_gone(state, size), do: state.appended - size
+
+  # Whether an error of a run that is `key` but for its run is still queued.
+  defp queued_run?(state, key),
+    do: Map.get(state.run_bases, key, 0) > errors_gone(state, state.size)
+
+  # Per run-less key, the last queued error of a run. Entries for errors gone from the queue are
+  # cleared out once there are more than the queue holds.
+  defp note_run_base(state, key, size) do
+    run_bases = Map.put(state.run_bases, key, state.appended)
+
+    if map_size(run_bases) > @max_queue do
+      gone = errors_gone(state, size)
+      %{state | run_bases: :maps.filter(fn _, last -> last > gone end, run_bases)}
+    else
+      %{state | run_bases: run_bases}
     end
   end
 
   defp held?(nil, _key), do: false
 
   defp held?(%{batch: batch, rest: rest}, key) do
-    Enum.any?([batch | rest], fn part -> Enum.any?(part.errors, &(coalesce_key(&1) == key)) end)
+    Enum.any?([batch | rest], fn part ->
+      Enum.any?(part.errors, &(coalesce_key(without_run(&1)) == key))
+    end)
   end
+
+  defp without_run(%{"context" => %{"run_id" => _} = context} = item),
+    do: %{item | "context" => Map.drop(context, ~w(run_id attempt max_attempts retry_in))}
+
+  defp without_run(item), do: item
 
   @impl true
   def handle_call(:state, _from, state) do
@@ -289,7 +384,8 @@ defmodule UpstatePhoenix.Reporter do
 
   def handle_info(:tick, state) do
     state = %{state | timer: nil}
-    # Off in Upstate (or the switch turned off): nothing stays queued.
+    # Off in Upstate (or the switch turned off): nothing stays queued. What is held for the
+    # first answer is apart from the queue and stays.
     state = if Config.errors_enabled?(), do: start_flush(state), else: discard_all(state)
     {:noreply, schedule(state)}
   end
@@ -329,6 +425,10 @@ defmodule UpstatePhoenix.Reporter do
       | queue: :queue.new(),
         size: 0,
         keys: %{},
+        run_bases: %{},
+        outcomes: :queue.new(),
+        outcome_count: 0,
+        outcomes_dropped: 0,
         dropped: 0,
         pending: nil,
         failures: 0,
@@ -354,7 +454,11 @@ defmodule UpstatePhoenix.Reporter do
         put_in(state.held.items, List.keyreplace(held.items, key, 0, {key, counted}))
 
       nil ->
-        %{state | held: hold_new(held, key, item)}
+        # With no slot left, another run of a held error is counted with it, without its run.
+        case length(held.items) >= @max_held && fold_held(held.items, item) do
+          items when is_list(items) -> put_in(state.held.items, items)
+          _ -> %{state | held: hold_new(held, key, item)}
+        end
     end
   rescue
     _ -> state
@@ -362,16 +466,33 @@ defmodule UpstatePhoenix.Reporter do
 
   # The minute limit holds before the answer too: only a repeat of a held error is counted.
   defp hold_over_cap(%{held: held} = state, item) do
-    if List.keymember?(held.items, coalesce_key(item), 0),
-      do: hold_early(state, item),
-      else: put_in(state.held.dropped, held.dropped + item_count(item))
+    case fold_held(held.items, item) do
+      nil -> put_in(state.held.dropped, held.dropped + item_count(item))
+      items -> put_in(state.held.items, items)
+    end
+  end
+
+  # The held items with `item` counted on the one that is the same but for its run, which then
+  # has none, or nil. A count already kept without a run is the one to add to.
+  defp fold_held(items, item) do
+    base = coalesce_key(without_run(item))
+
+    index =
+      Enum.find_index(items, fn {key, _} -> key == base end) ||
+        Enum.find_index(items, fn {_, first} -> coalesce_key(without_run(first)) == base end)
+
+    if index do
+      List.update_at(items, index, fn {_, first} ->
+        {base, put_count(without_run(first), item_count(first) + item_count(item))}
+      end)
+    end
   end
 
   defp hold_new(held, key, item) do
     bytes = held.bytes + byte_size(UpstatePhoenix.JSON.encode!(item))
 
     if length(held.items) < @max_held and bytes <= @max_held_bytes do
-      if held.items == [], do: expire_later()
+      if held.items == [] and held.outcome_count == 0, do: expire_later()
       %{held | items: [{key, item} | held.items], bytes: bytes}
     else
       %{held | dropped: held.dropped + 1}
@@ -392,7 +513,13 @@ defmodule UpstatePhoenix.Reporter do
       _ ->
         queue = :queue.in(item, state.queue)
         size = state.size + 1
-        state = %{state | keys: Map.put(state.keys, key, 0)}
+        state = %{state | keys: Map.put(state.keys, key, 0), appended: state.appended + 1}
+
+        state =
+          case without_run(item) do
+            ^item -> state
+            bare -> note_run_base(state, coalesce_key(bare), min(size, @max_queue))
+          end
 
         if size > @max_queue do
           {{:value, old}, queue} = :queue.out(queue)
@@ -432,7 +559,7 @@ defmodule UpstatePhoenix.Reporter do
     context = if is_map(item["context"]), do: item["context"], else: %{}
 
     {item["kind"], item["class"], item["message"], hour(item["at"]), context["controller_action"],
-     context["worker"], frames}
+     context["worker"], frames, context["run_id"], context["attempt"]}
   end
 
   # The server books a count at the item's hour, so repeats from another hour are another item.
@@ -480,7 +607,15 @@ defmodule UpstatePhoenix.Reporter do
     batch = batch |> without_stale_trace() |> without_stale_requests()
 
     case without_stale_performance(batch) do
-      %{errors: [], job_runs: [], dropped: 0, performance: nil, trace: [], requests: nil} ->
+      %{
+        errors: [],
+        job_runs: [],
+        outcomes: [],
+        dropped: 0,
+        performance: nil,
+        trace: [],
+        requests: nil
+      } ->
         %{state | pending: nil}
 
       # Nothing but expired performance detail was waiting: there is nothing left to send.
@@ -512,7 +647,8 @@ defmodule UpstatePhoenix.Reporter do
       minute = Map.get(batch, :perf_minute)
       batch = %{batch | performance: nil} |> Map.put(:perf_epoch, nil)
 
-      if batch.errors == [] and batch.job_runs == [] and batch.dropped == 0 and
+      if batch.errors == [] and batch.job_runs == [] and batch.outcomes == [] and
+           batch.dropped == 0 and
            Map.get(batch, :trace, []) == [] and is_nil(Map.get(batch, :requests)),
          do: {:empty, minute},
          else: batch
@@ -580,6 +716,8 @@ defmodule UpstatePhoenix.Reporter do
         id: id,
         errors: [],
         job_runs: [],
+        outcomes: [],
+        outcomes_dropped: 0,
         dropped: 0,
         last_minute: nil,
         performance: nil,
@@ -602,6 +740,8 @@ defmodule UpstatePhoenix.Reporter do
   defp build_new(state) do
     {items, queue, size} = take(state.queue, state.size, @max_batch)
     {items, keys} = apply_counts(items, state.keys)
+    {outcomes, outcomes_left, outcome_count} = take_outcomes(state, size)
+
     {job_runs, last_minute} = job_runs(state.last_job_minute)
     # The epoch is read before the section, so a discard during it leaves the batch stale.
     perf_epoch = UpstatePhoenix.Performance.epoch()
@@ -614,13 +754,15 @@ defmodule UpstatePhoenix.Reporter do
     # Tracing went off while the steps were taken: they belong to the discarded session.
     steps = if UpstatePhoenix.Trace.generation() == trace_gen, do: steps, else: []
 
-    if items == [] and job_runs == [] and dropped == 0 and is_nil(performance) and steps == [] and
-         is_nil(requests) do
+    if items == [] and job_runs == [] and outcomes == [] and dropped == 0 and
+         is_nil(performance) and steps == [] and is_nil(requests) do
       state
     else
       batch = %{
         errors: items,
         job_runs: job_runs,
+        outcomes: outcomes,
+        outcomes_dropped: state.outcomes_dropped,
         dropped: dropped,
         last_minute: last_minute,
         performance: performance,
@@ -633,7 +775,19 @@ defmodule UpstatePhoenix.Reporter do
         requests_gen: requests_gen
       }
 
-      launch(%{state | queue: queue, size: size, keys: keys, dropped: 0}, batch)
+      state = %{
+        state
+        | queue: queue,
+          size: size,
+          keys: keys,
+          run_bases: if(size == 0, do: %{}, else: state.run_bases),
+          outcomes: outcomes_left,
+          outcome_count: outcome_count,
+          outcomes_dropped: 0,
+          dropped: 0
+      }
+
+      launch(state, batch)
     end
   end
 
@@ -648,6 +802,21 @@ defmodule UpstatePhoenix.Reporter do
     error ->
       Logger.debug("upstate_phoenix: could not start a report (#{inspect(error.__struct__)})")
       state
+  end
+
+  # An outcome goes once the errors queued before it have, so none is sent ahead of its own.
+  # `size` is what is left of the error queue.
+  defp take_outcomes(state, size) do
+    gone = errors_gone(state, size)
+
+    ready =
+      state.outcomes
+      |> :queue.to_list()
+      |> Enum.take(@max_batch)
+      |> Enum.take_while(fn {after_errors, _} -> after_errors <= gone end)
+
+    {_, rest} = :queue.split(length(ready), state.outcomes)
+    {Enum.map(ready, &elem(&1, 1)), rest, state.outcome_count - length(ready)}
   end
 
   defp take(queue, size, count) do
@@ -718,6 +887,7 @@ defmodule UpstatePhoenix.Reporter do
       | errors: errors,
         job_runs: [],
         dropped: 0,
+        outcomes_dropped: 0,
         last_minute: nil,
         performance: nil,
         perf_minute: nil,
@@ -734,7 +904,7 @@ defmodule UpstatePhoenix.Reporter do
     else
       {a, b} = Enum.split(batch.errors, div(length(batch.errors), 2))
 
-      split_to_fit(%{batch | errors: a}) ++ split_to_fit(halve_rest(batch, b))
+      split_to_fit(%{batch | errors: a, outcomes: []}) ++ split_to_fit(halve_rest(batch, b))
     end
   end
 
@@ -749,6 +919,7 @@ defmodule UpstatePhoenix.Reporter do
       "job_runs" => batch.job_runs,
       "dropped" => %{"errors" => batch.dropped}
     }
+    |> put_outcomes(batch)
     |> put_batch_id(Map.get(batch, :id))
     |> put_performance(Map.get(batch, :performance))
     |> put_requests(Map.get(batch, :requests))
@@ -756,6 +927,20 @@ defmodule UpstatePhoenix.Reporter do
     |> put_role(role_for_payload())
     # What Upstate counts as part of the app, by the same rule as the settings check.
     |> Map.put("process", UpstatePhoenix.Running.process())
+  end
+
+  # Absent unless there is something to say.
+  defp put_outcomes(map, batch) do
+    map =
+      case Map.get(batch, :outcomes, []) do
+        [] -> map
+        outcomes -> Map.put(map, "job_outcomes", outcomes)
+      end
+
+    case Map.get(batch, :outcomes_dropped, 0) do
+      0 -> map
+      n -> put_in(map["dropped"]["job_outcomes"], n)
+    end
   end
 
   defp put_performance(map, nil), do: map
@@ -1071,7 +1256,10 @@ defmodule UpstatePhoenix.Reporter do
     {a, b} = Enum.split(batch.errors, div(length(batch.errors), 2))
 
     halves =
-      Enum.map([%{batch | errors: a}, halve_rest(batch, b)], &Map.put(&1, :id, new_batch_id()))
+      Enum.map(
+        [%{batch | errors: a, outcomes: []}, halve_rest(batch, b)],
+        &Map.put(&1, :id, new_batch_id())
+      )
 
     launch_part(state, halves ++ pending)
   end

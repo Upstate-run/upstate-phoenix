@@ -1,3 +1,8 @@
+# 0.16.0
+
+- Upstate now shows whether a failed Oban job succeeded on a later attempt or gave up.
+- Job errors now include the job's id. Job arguments are still never sent.
+
 # 0.15.0
 
 - Each node now tells Upstate its process type, your app version and when it started, with the settings check it already makes, so Upstate can confirm a deploy even while a process is idle. Set `role` or `UPSTATE_ROLE` to name your workers.

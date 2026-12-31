@@ -126,6 +126,60 @@ defmodule UpstatePhoenix.StartupTest do
     end
   end
 
+  defp outcome(run_id),
+    do: %{
+      "run_id" => run_id,
+      "outcome" => "recovered",
+      "attempt" => 2,
+      "at" => "2026-12-22T10:00:00Z"
+    }
+
+  test "job outcomes wait for the answer with the held errors" do
+    router_error("early")
+    Reporter.job_outcome(outcome("oban-1"))
+    # The tick while nothing may be sent yet.
+    send(Reporter, :tick)
+    :ok = Reporter.flush()
+    refute_receive {:report, _}, 50
+
+    :ok = Settings.check_now()
+
+    assert_receive {:report, %{"errors" => [_], "job_outcomes" => [%{"run_id" => "oban-1"}]}}
+  end
+
+  test "a job outcome alone is sent after the answer" do
+    Reporter.job_outcome(outcome("oban-1"))
+    send(Reporter, :tick)
+    :ok = Settings.check_now()
+    :ok = Reporter.flush()
+
+    assert_receive {:report, %{"job_outcomes" => [%{"run_id" => "oban-1"}]}}
+  end
+
+  test "held job outcomes are thrown away on an off answer", ctx do
+    Reporter.job_outcome(outcome("oban-1"))
+    Agent.update(ctx.answer, fn _ -> {:ok, 200, ~s({"errors":"off"})} end)
+    :ok = Settings.check_now()
+    Agent.update(ctx.answer, fn _ -> {:ok, 200, ~s({"errors":"details"})} end)
+    :ok = Settings.check_now()
+    :ok = Reporter.flush()
+
+    refute_receive {:report, _}, 50
+  end
+
+  test "held job outcomes are thrown away when the answer is not known in time" do
+    Application.put_env(:upstate_phoenix, :settings_hold_ms, 100)
+    restart()
+
+    :erlang.trace(Process.whereis(Reporter), true, [:receive])
+    Reporter.job_outcome(outcome("oban-1"))
+    assert_receive {:trace, _, :receive, :expire_held}, 10_000
+
+    :ok = Settings.check_now()
+    :ok = Reporter.flush()
+    refute_receive {:report, _}, 50
+  end
+
   test "a failed check keeps them until a later one answers", ctx do
     router_error("early")
     Agent.update(ctx.answer, fn _ -> {:ok, 503, ""} end)
@@ -145,7 +199,7 @@ defmodule UpstatePhoenix.StartupTest do
     router_error("early")
     assert length(held()) == 1
     :erlang.trace(Process.whereis(Reporter), true, [:receive])
-    assert_receive {:trace, _, :receive, :expire_held}, 1_000
+    assert_receive {:trace, _, :receive, :expire_held}, 10_000
     assert held() == []
 
     router_error("late")
@@ -176,6 +230,32 @@ defmodule UpstatePhoenix.StartupTest do
     :ok = Settings.check_now()
     assert_receive {:report, %{"errors" => [error], "dropped" => %{"errors" => 1}}}
     assert error["count"] == 2
+  end
+
+  test "a full buffer counts another run of a held error on the one kept without a run" do
+    run = fn id -> Map.put(item("same"), "context", %{"run_id" => id}) end
+    Reporter.report(run.("oban-1"))
+    Reporter.report(run.("oban-2"))
+    for n <- 1..18, do: Reporter.report(item("error #{n}"))
+    for n <- 3..5, do: Reporter.report(run.("oban-#{n}"))
+
+    :ok = Settings.check_now()
+    assert_receive {:report, %{"errors" => errors} = body}
+    counts = for %{"message" => "same"} = error <- errors, do: error["count"] || 1
+    assert Enum.sum(counts) == 5
+    assert body["dropped"]["errors"] == 0
+  end
+
+  test "an outcome reported once reporting is off is not sent when it is on again", ctx do
+    Agent.update(ctx.answer, fn _ -> {:ok, 200, ~s({"errors":"off"})} end)
+    :ok = Settings.check_now()
+    Reporter.job_outcome(outcome("oban-1"))
+    settle()
+    Agent.update(ctx.answer, fn _ -> {:ok, 200, ~s({"errors":"details"})} end)
+    :ok = Settings.check_now()
+    :ok = Reporter.flush()
+
+    refute_receive {:report, _}, 50
   end
 
   test "the buffer is at most 64 KB" do

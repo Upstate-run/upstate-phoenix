@@ -255,6 +255,99 @@ defmodule UpstatePhoenix.ErrorsTest do
       assert [%{"class" => "ArgumentError", "message" => "real cause"}] = body["errors"]
     end
 
+    defp oban_job(extra) do
+      Map.merge(
+        %{
+          __struct__: Oban.Job,
+          meta: %{},
+          id: 7,
+          worker: "Shop.ChargeCard",
+          args: %{"card" => "4242"},
+          queue: "billing",
+          attempt: 2,
+          max_attempts: 5,
+          errors: []
+        },
+        extra
+      )
+    end
+
+    defp fail(job, state, metadata \\ %{}) do
+      {exception, stack} = raised(fn -> raise "declined" end)
+
+      :telemetry.execute(
+        [:oban, :job, :exception],
+        %{duration: 1},
+        Map.merge(
+          %{job: job, kind: :error, reason: exception, stacktrace: stack, state: state},
+          metadata
+        )
+      )
+    end
+
+    defp stop(job, state, metadata \\ %{}),
+      do:
+        :telemetry.execute(
+          [:oban, :job, :stop],
+          %{duration: 1},
+          Map.merge(%{job: job, state: state}, metadata)
+        )
+
+    test "a failed run that will retry names the run and its attempt, never a wait" do
+      fail(oban_job(%{}), :failure)
+
+      body = wait_flush()
+      [%{"context" => context}] = body["errors"]
+
+      assert %{"run_id" => "oban-7", "attempt" => 2, "max_attempts" => 5} = context
+      refute Map.has_key?(context, "retry_in")
+
+      refute Map.has_key?(body, "job_outcomes")
+      refute inspect(body) =~ "4242"
+    end
+
+    test "a run that failed earlier and now succeeds is recovered" do
+      stop(oban_job(%{attempt: 9, errors: [%{"attempt" => 8}]}), :success)
+
+      :ok = UpstatePhoenix.Reporter.flush()
+      assert_receive {:wire, json}, 1_000
+      {:ok, body} = UpstatePhoenix.JSON.decode(json)
+
+      assert [%{"run_id" => "oban-7", "outcome" => "recovered", "attempt" => 9, "at" => _}] =
+               body["job_outcomes"]
+
+      assert body["errors"] == []
+    end
+
+    test "a first success, a snoozed run and a success after a snooze say nothing" do
+      stop(oban_job(%{attempt: 1}), :success)
+      stop(oban_job(%{}), :snoozed)
+      stop(oban_job(%{attempt: 4, meta: %{"snoozed" => 3}}), :success)
+      stop(oban_job(%{errors: [%{"attempt" => 1}]}), :cancelled)
+
+      :ok = UpstatePhoenix.Reporter.flush()
+      refute_receive {:wire, _}, 200
+    end
+
+    test "a discarded run gave up, in the report that carries its error" do
+      fail(oban_job(%{attempt: 5}), :discard)
+
+      body = wait_flush()
+      assert [%{"context" => context}] = body["errors"]
+      refute Map.has_key?(context, "retry_in")
+
+      assert [%{"run_id" => "oban-7", "outcome" => "gave_up", "attempt" => 5}] =
+               body["job_outcomes"]
+    end
+
+    test "a discard returned by the job gave up, and another prefix has its own run ids" do
+      stop(oban_job(%{}), :discard, %{error: {:discard, "no"}, conf: %{prefix: "billing"}})
+
+      body = wait_flush()
+      assert [%{"context" => %{"run_id" => "oban-billing:7"}}] = body["errors"]
+      assert [%{"run_id" => "oban-billing:7", "outcome" => "gave_up"}] = body["job_outcomes"]
+    end
+
     test "nothing is queued when the flag is off" do
       Application.put_env(:upstate_phoenix, :errors, false)
       {exception, stack} = raised(fn -> raise "boom" end)

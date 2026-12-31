@@ -105,7 +105,7 @@ config :upstate_phoenix,
 
 Unhandled exceptions from Phoenix requests (status 500 and up) and Oban jobs are sent to `POST /ingest/v1/app-reports` from your server, as gzip JSON with the health token as the bearer, every 10 seconds or 50 items.
 
-**Sent:** exception class; message scrubbed and cut to 1,024 bytes; up to 40 stack frames (relative path or `gem:<app>`, line, function, in-app flag); time; app version and container hostname; route template, HTTP method, status, user-agent class, `Controller#action`, request id; for a job the worker module and queue wait; and on a worker-only node the per-minute job-run counts and duration buckets.
+**Sent:** exception class; message scrubbed and cut to 1,024 bytes; up to 40 stack frames (relative path or `gem:<app>`, line, function, in-app flag); time; app version and container hostname; route template, HTTP method, status, user-agent class, `Controller#action`, request id; for a job the worker module, queue wait, job id (`oban-<id>`), attempt and maximum, and later whether that job recovered or was discarded; and on a worker-only node the per-minute job-run counts and duration buckets.
 
 **Never sent:** request bodies, headers, cookies, query strings, parameter values, user ids or emails, job arguments, queue names, local variables, environment variables, source lines or raw user agents.
 
